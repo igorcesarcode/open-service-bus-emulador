@@ -30,7 +30,6 @@ var (
 	StoreStatements      = counter("osb.store.statements", "{statement}", "SQL statements written")
 	HTTPRequests         = counter("osb.http.requests", "{request}", "HTTP requests served")
 	MCPToolCalls         = counter("osb.mcp.tool_calls", "{call}", "MCP tool calls")
-	AMQPFrames           = counter("osb.amqp.frames", "{frame}", "AMQP frames by direction and performative")
 
 	OperationDuration   = histogram("osb.operation.duration", "s", "Duration of broker and server operations")
 	MessageSize         = histogram("osb.message.size", "By", "Size of messages sent")
@@ -43,7 +42,6 @@ var (
 	HTTPDuration        = histogram("osb.http.duration", "s", "Duration of HTTP requests")
 
 	Connections = updown("osb.connections", "{connection}", "Open AMQP connections")
-	Links       = updown("osb.links", "{link}", "Open AMQP links")
 )
 
 func counter(name, unit, desc string) metric.Int64Counter {
@@ -166,6 +164,3 @@ func SpanFromContext(ctx context.Context) trace.Span { return trace.SpanFromCont
 
 // Entity is the attribute naming a queue, topic or subscription path.
 func Entity(path string) attribute.KeyValue { return attribute.String("osb.entity", path) }
-
-// Count is the attribute giving how many items an operation handled.
-func Count(n int) attribute.KeyValue { return attribute.Int("osb.count", n) }

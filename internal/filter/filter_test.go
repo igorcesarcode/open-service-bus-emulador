@@ -601,3 +601,160 @@ func TestDocumentedAction(t *testing.T) {
 		t.Errorf("CorrelationId = %v, want low", m.sys["CorrelationId"])
 	}
 }
+
+func TestFilterEdgeCasesAndCompat(t *testing.T) {
+	msg := newMessage()
+	msg.user["_private"] = "ok"
+	msg.user["_"] = int64(7)
+	msg.user["a.b"] = "dotted"
+	msg.user["uni"] = "café-🚀-end"
+	msg.user["longA"] = strings.Repeat("a", 60)
+
+	tests := []struct {
+		name   string
+		expr   string
+		params Values
+		want   bool
+	}{
+		// Leading underscore identifiers (Compat P2 #17).
+		{"leading underscore", `_private = 'ok'`, nil, true},
+		{"bare underscore", `_ = 7`, nil, true},
+		{"scoped leading underscore", `user._private = 'ok'`, nil, true},
+		// EXISTS(property(...)) / EXISTS(p(...)) (Compat P2 #17).
+		{"exists property dotted", `EXISTS(property('a.b'))`, nil, true},
+		{"exists p dotted", `EXISTS(p('a.b'))`, nil, true},
+		{"exists property missing", `EXISTS(property('no.such'))`, nil, false},
+		{"exists property sys present", `EXISTS(property('sys.Label'))`, nil, true},
+		{"exists property sys absent", `EXISTS(p('sys.CorrelationId'))`, nil, false},
+		{"exists property dynamic param", `EXISTS(property(@name))`, Values{"@name": "a.b"}, true},
+		{"exists property dynamic missing", `EXISTS(property(@name))`, Values{"@name": "nope"}, false},
+		// String + NULL propagation (Compat P2 #17).
+		{"str plus null is null", `'a' + NULL IS NULL`, nil, true},
+		{"null plus str is null", `NULL + 'a' IS NULL`, nil, true},
+		{"str plus null not equal str", `'a' + NULL = 'a'`, nil, false},
+		{"str plus null prop is null", `color + nothing IS NULL`, nil, true},
+		{"str plus null prop eq", `color + nothing = 'blue'`, nil, false},
+		// LIKE Unicode, escapes, and ReDoS resistance.
+		{"like unicode single rune", `uni LIKE 'caf_-_-end'`, nil, true},
+		{"like unicode single rune mismatch", `uni LIKE 'caf__-end'`, nil, false},
+		{"like unicode prefix", `uni LIKE 'café%'`, nil, true},
+		{"like unicode suffix", `uni LIKE '%🚀-end'`, nil, true},
+		{"like unicode contains", `uni LIKE '%-🚀-%'`, nil, true},
+		{"like escape percent", `Path LIKE '%!%' ESCAPE '!'`, nil, true},
+		{"like escape char is percent", `Path LIKE 'C:\temp\a_b%%' ESCAPE '%'`, nil, true},
+		{"like redos non-match", `longA LIKE '%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%b'`, nil, false},
+		{"like redos match", `longA LIKE '%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a'`, nil, true},
+		// Pre-indexed IN sets with type conversions and mismatches.
+		{"in string set hit", `color IN ('red', 'green', 'blue', 'yellow')`, nil, true},
+		{"in string set miss", `color IN ('red', 'green', 'yellow')`, nil, false},
+		{"in string set type mismatch", `quantity IN ('10', '20')`, nil, false},
+		{"not in string set type mismatch", `NOT (quantity IN ('10', '20'))`, nil, true},
+		{"in int set hit", `quantity IN (1, 5, 10, 20)`, nil, true},
+		{"in int set miss", `quantity IN (1, 5, 20)`, nil, false},
+		{"in int set with float lhs", `price IN (9, 10)`, nil, false},
+		{"in int set with exact float lhs", `10.0 IN (1, 10, 20)`, nil, true},
+		{"in int set with null item", `quantity IN (1, NULL, 2)`, nil, false},
+		{"not in int set with null item", `NOT (quantity IN (1, NULL, 2))`, nil, false},
+	}
+	for _, tt := range tests {
+		f, err := ParseSQLFilter(tt.expr)
+		if err != nil {
+			t.Errorf("%s: ParseSQLFilter(%q) error: %v", tt.name, tt.expr, err)
+			continue
+		}
+		if len(tt.params) > 0 {
+			f = f.WithParameters(tt.params)
+		}
+		got, err := f.Match(msg)
+		if err != nil {
+			t.Errorf("%s: Match(%q) error: %v", tt.name, tt.expr, err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("%s: Match(%q) = %v, want %v", tt.name, tt.expr, got, tt.want)
+		}
+	}
+
+	// Unknown system property inside EXISTS(property(...)) must fail at eval time.
+	for _, expr := range []string{`EXISTS(property('sys.Nope'))`, `EXISTS(p(@bad))`} {
+		f, err := ParseSQLFilter(expr)
+		if err != nil {
+			t.Fatalf("ParseSQLFilter(%q) error: %v", expr, err)
+		}
+		f = f.WithParameters(Values{"@bad": "sys.Nope"})
+		if _, err := f.Match(msg); !IsEvalError(err) {
+			t.Errorf("%q: Match() err = %v, want EvalError", expr, err)
+		}
+	}
+}
+
+func TestCompiledCorrelationFilterParity(t *testing.T) {
+	msg := newMessage()
+	cases := []CorrelationFilter{
+		{},
+		{Subject: "order.created"},
+		{Subject: "Order.Created"},
+		{ContentType: "application/json", MessageID: "m-1"},
+		{CorrelationID: "c"},
+		{Properties: Values{"color": "blue", "quantity": 10.0}},
+		{Properties: Values{"Color": "blue"}},
+		{Subject: "order.created", Properties: Values{"color": "red"}},
+		{Properties: Values{"missing": "x"}},
+	}
+	for i, cf := range cases {
+		compiled := cf.Compile()
+		want := cf.Match(msg)
+		got := compiled.Match(msg)
+		if got != want {
+			t.Errorf("case %d: Compiled.Match() = %v, want %v", i, got, want)
+		}
+		if i == 0 && !compiled.MatchAll() {
+			t.Errorf("empty CompiledCorrelationFilter.MatchAll() = false, want true")
+		}
+		if i > 0 && compiled.MatchAll() {
+			t.Errorf("case %d: non-empty CompiledCorrelationFilter.MatchAll() = true", i)
+		}
+	}
+}
+
+func BenchmarkSQLFilterEval(b *testing.B) {
+	msg := newMessage()
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{"eq_and_sys", `sys.Label = 'order.created' AND color = 'blue' AND quantity >= 10`},
+		{"in_strings", `color IN ('red', 'green', 'yellow', 'purple', 'orange', 'blue')`},
+		{"like_prefix", `sys.Label LIKE 'order.%'`},
+		{"like_general", `sys.Label LIKE 'o%r._re%d'`},
+	}
+	for _, tc := range cases {
+		f, err := ParseSQLFilter(tc.expr)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				ok, err := f.Match(msg)
+				if err != nil || !ok {
+					b.Fatalf("unexpected result: %v, %v", ok, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCompiledCorrelationFilter(b *testing.B) {
+	msg := newMessage()
+	cf := (&CorrelationFilter{
+		Subject:    "order.created",
+		Properties: Values{"color": "blue", "quantity": int64(10)},
+	}).Compile()
+	b.ReportAllocs()
+	for b.Loop() {
+		if !cf.Match(msg) {
+			b.Fatal("expected match")
+		}
+	}
+}

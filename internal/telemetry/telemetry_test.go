@@ -73,7 +73,7 @@ var errUser = errors.New("the caller was wrong")
 func TestOperationSpans(t *testing.T) {
 	rec := recording(t)
 
-	_, done := Operation(context.Background(), "broker.send", Entity("orders"), Count(3))
+	_, done := Operation(context.Background(), "broker.send", Entity("orders"), attribute.Int("osb.count", 3))
 	var err error
 	done(&err)
 

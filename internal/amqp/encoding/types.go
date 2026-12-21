@@ -122,6 +122,20 @@ func (m *Map) Delete(key any) {
 }
 
 func keysEqual(a, b any) bool {
+	switch a := a.(type) {
+	case string:
+		bs, ok := b.(string)
+		return ok && a == bs
+	case Symbol:
+		bs, ok := b.(Symbol)
+		return ok && a == bs
+	case uint64:
+		bu, ok := b.(uint64)
+		return ok && a == bu
+	case int64:
+		bi, ok := b.(int64)
+		return ok && a == bi
+	}
 	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
 	if ta != tb {
 		return false

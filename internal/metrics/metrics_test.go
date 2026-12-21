@@ -3,6 +3,8 @@ package metrics
 import (
 	"bytes"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -116,4 +118,170 @@ func TestWritePrometheus(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, buf.String())
 		}
 	}
+}
+
+func TestEntityCountersAndRecordRequest(t *testing.T) {
+	r := NewRecorder()
+	topic := r.Entity("events")
+	sub := r.Entity("events/subscriptions/s1")
+	queue := r.Entity("orders")
+
+	queue.RecordRequest(t0, SuccessfulRequests, IncomingMessages, 5, nil)
+	sub.RecordRequest(t0, SuccessfulRequests, OutgoingMessages, 3, topic)
+	r.Entity(Namespace).RecordRequest(t0, UserErrors, "", 0, nil)
+
+	drained := r.Drain(t0, true)
+	got := map[string]int64{}
+	for _, s := range drained {
+		got[s.Entity+"|"+string(s.Name)] += s.Value
+	}
+	want := map[string]int64{
+		"|IncomingRequests":                         3,
+		"|SuccessfulRequests":                       2,
+		"|UserErrors":                               1,
+		"|IncomingMessages":                         5,
+		"|OutgoingMessages":                         3,
+		"orders|IncomingRequests":                   1,
+		"orders|SuccessfulRequests":                 1,
+		"orders|IncomingMessages":                   5,
+		"events|IncomingRequests":                   1,
+		"events|SuccessfulRequests":                 1,
+		"events|OutgoingMessages":                   3,
+		"events/subscriptions/s1|IncomingRequests":  1,
+		"events/subscriptions/s1|SuccessfulRequests": 1,
+		"events/subscriptions/s1|OutgoingMessages":  3,
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("drained[%q] = %d, want %d", k, got[k], w)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("drained keys = %v, want %v", got, want)
+	}
+}
+
+func TestRestorePreservesBucketsWithoutDoubleTotals(t *testing.T) {
+	r := NewRecorder()
+	r.Add(t0, IncomingMessages, 7, "q")
+	samples := r.Drain(t0, true)
+	r.Restore(samples)
+	got := r.Drain(t0, true)
+	var sum int64
+	for _, s := range got {
+		if s.Entity == "q" && s.Name == IncomingMessages {
+			sum += s.Value
+		}
+	}
+	if sum != 7 {
+		t.Fatalf("restored drain = %d, want 7", sum)
+	}
+	for _, tot := range r.Totals() {
+		if tot.Entity == "q" && tot.Name == IncomingMessages && tot.Value != 7 {
+			t.Errorf("total after Restore = %d, want 7", tot.Value)
+		}
+	}
+}
+
+func TestRecorderConcurrentAddAndDrainExact(t *testing.T) {
+	r := NewRecorder()
+	const (
+		workers   = 16
+		perWorker = 5000
+	)
+	var (
+		wg          sync.WaitGroup
+		drainedNS   atomic.Int64
+		drainedQ    atomic.Int64
+		stopDrainer = make(chan struct{})
+	)
+	ec := r.Entity("orders")
+
+	// Continuous concurrent drainer across rolling minutes.
+	var drainWG sync.WaitGroup
+	drainWG.Add(1)
+	go func() {
+		defer drainWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopDrainer:
+				return
+			default:
+			}
+			at := t0.Add(time.Duration(i%4) * time.Minute)
+			for _, s := range r.Drain(at, i%7 == 0) {
+				if s.Name == IncomingMessages {
+					if s.Entity == Namespace {
+						drainedNS.Add(s.Value)
+					} else if s.Entity == "orders" {
+						drainedQ.Add(s.Value)
+					}
+				}
+			}
+			_ = r.Pending("orders")
+			_ = r.Totals()
+		}
+	}()
+
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range perWorker {
+				at := t0.Add(time.Duration((i/500)%4) * time.Minute)
+				if id%2 == 0 {
+					ec.Add(at, IncomingMessages, 1, nil)
+				} else {
+					r.Add(at, IncomingMessages, 1, "orders")
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stopDrainer)
+	drainWG.Wait()
+
+	for _, s := range r.Drain(t0.Add(10*time.Minute), true) {
+		if s.Name == IncomingMessages {
+			if s.Entity == Namespace {
+				drainedNS.Add(s.Value)
+			} else if s.Entity == "orders" {
+				drainedQ.Add(s.Value)
+			}
+		}
+	}
+
+	const want = int64(workers * perWorker)
+	if got := drainedNS.Load(); got != want {
+		t.Errorf("total drained namespace IncomingMessages = %d, want %d", got, want)
+	}
+	if got := drainedQ.Load(); got != want {
+		t.Errorf("total drained orders IncomingMessages = %d, want %d", got, want)
+	}
+	for _, tot := range r.Totals() {
+		if tot.Name == IncomingMessages && tot.Value != want {
+			t.Errorf("Totals[%q] = %d, want %d", tot.Entity, tot.Value, want)
+		}
+	}
+}
+
+func BenchmarkRecorderAddParallel(b *testing.B) {
+	r := NewRecorder()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			r.Add(t0, IncomingRequests, 1, "orders")
+			r.Add(t0, SuccessfulRequests, 1, "orders")
+			r.Add(t0, IncomingMessages, 1, "orders")
+		}
+	})
+}
+
+func BenchmarkEntityCountersRecordRequestParallel(b *testing.B) {
+	r := NewRecorder()
+	ec := r.Entity("orders")
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			ec.RecordRequest(t0, SuccessfulRequests, IncomingMessages, 1, nil)
+		}
+	})
 }

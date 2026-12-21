@@ -21,6 +21,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,6 +68,10 @@ func newPoster(endpoint string) (*poster, error) {
 
 var errExporterShutdown = errors.New("exporter is shut down")
 
+var gzipPool = sync.Pool{
+	New: func() any { return gzip.NewWriter(io.Discard) },
+}
+
 // post sends body, retrying transient failures a few times.
 func (p *poster) post(ctx context.Context, doc any) error {
 	if p.closed.Load() {
@@ -77,9 +82,18 @@ func (p *poster) post(ctx context.Context, doc any) error {
 		return err
 	}
 	var zipped bytes.Buffer
-	zw := gzip.NewWriter(&zipped)
-	zw.Write(raw)
-	zw.Close()
+	zw := gzipPool.Get().(*gzip.Writer)
+	zw.Reset(&zipped)
+	_, werr := zw.Write(raw)
+	cerr := zw.Close()
+	zw.Reset(io.Discard)
+	gzipPool.Put(zw)
+	if werr != nil {
+		return werr
+	}
+	if cerr != nil {
+		return cerr
+	}
 
 	var last error
 	for attempt := 0; attempt < 4; attempt++ {

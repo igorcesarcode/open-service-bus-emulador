@@ -128,41 +128,56 @@ func (v *Values) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-type paramNode struct{ name string }
+type paramNode struct {
+	name string
+	key  string // lower-case name without leading @
+}
+
+func newParamNode(name string) *paramNode {
+	return &paramNode{
+		name: name,
+		key:  strings.ToLower(strings.TrimPrefix(name, "@")),
+	}
+}
 
 func (n *paramNode) eval(m Message) (any, error) {
 	if p, ok := m.(interface{ param(string) (any, bool) }); ok {
-		if v, ok := p.param(n.name); ok {
-			return normalize(v), nil
+		if v, ok := p.param(n.key); ok {
+			return v, nil
 		}
 	}
 	return nil, evalErrorf("parameter %s is not defined", n.name)
 }
 
-// lookupParam finds a parameter by name, case-insensitively, with or
-// without its @.
-func lookupParam(params Values, name string) (any, bool) {
-	if v, ok := params[name]; ok {
-		return v, true
+// normalizeParams pre-lowercases parameter names (stripping any leading @)
+// and pre-normalizes their values so evaluation performs a single O(1) lookup.
+func normalizeParams(params Values) map[string]any {
+	if len(params) == 0 {
+		return nil
 	}
+	out := make(map[string]any, len(params))
 	for k, v := range params {
-		if strings.EqualFold(strings.TrimPrefix(k, "@"), strings.TrimPrefix(name, "@")) {
-			return v, true
-		}
+		out[strings.ToLower(strings.TrimPrefix(k, "@"))] = normalize(v)
 	}
-	return nil, false
+	return out
 }
 
 type paramMessage struct {
 	Message
-	params Values
+	params map[string]any
 }
 
-func (m *paramMessage) param(name string) (any, bool) { return lookupParam(m.params, name) }
+func (m *paramMessage) param(key string) (any, bool) {
+	v, ok := m.params[key]
+	return v, ok
+}
 
 type paramMutableMessage struct {
 	MutableMessage
-	params Values
+	params map[string]any
 }
 
-func (m *paramMutableMessage) param(name string) (any, bool) { return lookupParam(m.params, name) }
+func (m *paramMutableMessage) param(key string) (any, bool) {
+	v, ok := m.params[key]
+	return v, ok
+}

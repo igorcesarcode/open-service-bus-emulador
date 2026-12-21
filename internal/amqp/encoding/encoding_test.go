@@ -227,3 +227,273 @@ func TestUUIDString(t *testing.T) {
 		t.Errorf("String() = %q, want %q", got, want)
 	}
 }
+
+func TestReaderSkip(t *testing.T) {
+	ts := time.UnixMilli(1735689600123).UTC()
+	values := []any{
+		nil,
+		true,
+		false,
+		uint8(42),
+		uint16(1000),
+		uint32(0),
+		uint32(12),
+		uint32(1 << 20),
+		uint64(0),
+		uint64(9),
+		uint64(1 << 40),
+		int8(-5),
+		int16(-500),
+		int32(-10),
+		int32(-100000),
+		int64(7),
+		int64(1 << 50),
+		float32(1.25),
+		float64(2.5),
+		Decimal32{1, 2, 3, 4},
+		Decimal64{1, 2, 3, 4, 5, 6, 7, 8},
+		Decimal128{15: 1},
+		Char('x'),
+		ts,
+		UUID{0: 1, 15: 2},
+		[]byte{1, 2, 3},
+		bytes.Repeat([]byte("b"), 400),
+		"short",
+		strings.Repeat("s", 400),
+		Symbol("sym"),
+		Symbol(strings.Repeat("y", 300)),
+		[]any{},
+		[]any{int32(1), "two", nil},
+		func() []any {
+			out := make([]any, 300)
+			for i := range out {
+				out[i] = uint32(i)
+			}
+			return out
+		}(),
+		Map{{Key: Symbol("a"), Value: "b"}},
+		Array{Symbol("a"), Symbol("b")},
+		Array{Symbol(strings.Repeat("z", 300))},
+		Described{Descriptor: uint64(0x75), Value: bytes.Repeat([]byte("d"), 512)},
+		Described{Descriptor: Symbol("amqp:amqp-value:*"), Value: Map{{Key: "k", Value: []any{true, int64(9)}}}},
+	}
+	for i, v := range values {
+		var w Writer
+		if err := w.Write(v); err != nil {
+			t.Fatalf("case %d Write() error: %v", i, err)
+		}
+		w.WriteString("sentinel")
+		r := NewReader(w.Bytes())
+		if err := r.Skip(); err != nil {
+			t.Fatalf("case %d Skip(%T) error: %v", i, v, err)
+		}
+		got, err := r.Read()
+		if err != nil {
+			t.Fatalf("case %d Read(sentinel) error: %v", i, err)
+		}
+		if got != "sentinel" || r.Len() != 0 {
+			t.Fatalf("case %d after Skip: got %v, rem=%d", i, got, r.Len())
+		}
+	}
+
+	// Malformed inputs must fail cleanly.
+	malformed := [][]byte{
+		{},
+		{0xff},
+		{0x00, 0x53, 0x75}, // described without value
+		{0xa0, 5, 1, 2},    // truncated vbin8
+		{0xc0, 0},          // list8 size < 1
+		{0xd0, 0, 0, 0, 2}, // list32 size < 4
+		{0xc1, 5, 2, 0x40}, // truncated map8
+	}
+	for i, b := range malformed {
+		r := NewReader(b)
+		if err := r.Skip(); err == nil {
+			t.Errorf("malformed %d (% x): Skip() succeeded, want error", i, b)
+		}
+	}
+}
+
+func TestInPlaceListAndMapPromotion(t *testing.T) {
+	// Empty list -> 0x45.
+	var w Writer
+	pos := w.BeginList()
+	w.EndList(pos, 0)
+	if !bytes.Equal(w.Bytes(), []byte{0x45}) {
+		t.Fatalf("empty list = % x, want 45", w.Bytes())
+	}
+
+	// Small list -> 0xc0 (list8).
+	w.Reset()
+	pos = w.BeginList()
+	w.WriteUint32(1)
+	w.WriteString("ok")
+	w.EndList(pos, 2)
+	if w.Bytes()[0] != 0xc0 {
+		t.Fatalf("small list code = 0x%02x, want 0xc0", w.Bytes()[0])
+	}
+	got, err := Unmarshal(w.Bytes())
+	if err != nil {
+		t.Fatalf("Unmarshal(small list) error: %v", err)
+	}
+	if diff := cmp.Diff([]any{uint32(1), "ok"}, got); diff != "" {
+		t.Fatalf("small list mismatch:\n%s", diff)
+	}
+
+	// Byte-size promotion boundary (> 254 payload bytes -> 0xd0 list32).
+	w.Reset()
+	pos = w.BeginList()
+	big := strings.Repeat("a", 260)
+	w.WriteString(big)
+	w.EndList(pos, 1)
+	if w.Bytes()[0] != 0xd0 {
+		t.Fatalf("large-payload list code = 0x%02x, want 0xd0", w.Bytes()[0])
+	}
+	got, err = Unmarshal(w.Bytes())
+	if err != nil {
+		t.Fatalf("Unmarshal(large-payload list) error: %v", err)
+	}
+	if diff := cmp.Diff([]any{big}, got); diff != "" {
+		t.Fatalf("large-payload list mismatch:\n%s", diff)
+	}
+
+	// Count promotion boundary (256 one-byte elements -> 0xd0 list32).
+	w.Reset()
+	pos = w.BeginList()
+	wantList := make([]any, 256)
+	for i := range 256 {
+		w.WriteNull()
+		wantList[i] = nil
+	}
+	w.EndList(pos, 256)
+	if w.Bytes()[0] != 0xd0 {
+		t.Fatalf("256-item list code = 0x%02x, want 0xd0", w.Bytes()[0])
+	}
+	got, err = Unmarshal(w.Bytes())
+	if err != nil {
+		t.Fatalf("Unmarshal(256-item list) error: %v", err)
+	}
+	if diff := cmp.Diff(wantList, got); diff != "" {
+		t.Fatalf("256-item list mismatch:\n%s", diff)
+	}
+
+	// Map promotion boundary (> 254 bytes -> 0xd1 map32).
+	var m Map
+	for i := range 30 {
+		m = append(m, MapEntry{Key: Symbol("key-" + string(rune('a'+i%26))), Value: strings.Repeat("v", 10)})
+	}
+	w.Reset()
+	if err := w.WriteMap(m); err != nil {
+		t.Fatalf("WriteMap() error: %v", err)
+	}
+	if w.Bytes()[0] != 0xd1 {
+		t.Fatalf("large map code = 0x%02x, want 0xd1", w.Bytes()[0])
+	}
+	got, err = Unmarshal(w.Bytes())
+	if err != nil {
+		t.Fatalf("Unmarshal(large map) error: %v", err)
+	}
+	if diff := cmp.Diff(m, got); diff != "" {
+		t.Fatalf("large map mismatch:\n%s", diff)
+	}
+}
+
+func TestReadDescriptorAndWriteSymbols(t *testing.T) {
+	cases := []struct {
+		desc  any
+		code  uint64
+		sym   Symbol
+		isSym bool
+	}{
+		{uint64(0), 0, "", false},
+		{uint64(0x73), 0x73, "", false},
+		{uint64(0x000001370000000c), 0x000001370000000c, "", false},
+		{Symbol("amqp:header:list"), 0, "amqp:header:list", true},
+		{Symbol(strings.Repeat("x", 300)), 0, Symbol(strings.Repeat("x", 300)), true},
+	}
+	for _, tc := range cases {
+		var w Writer
+		if err := w.Write(Described{Descriptor: tc.desc, Value: nil}); err != nil {
+			t.Fatalf("Write(%v) error: %v", tc.desc, err)
+		}
+		r := NewReader(w.Bytes())
+		code, sym, isSym, err := r.ReadDescriptor()
+		if err != nil {
+			t.Fatalf("ReadDescriptor(%v) error: %v", tc.desc, err)
+		}
+		if code != tc.code || sym != tc.sym || isSym != tc.isSym {
+			t.Errorf("ReadDescriptor(%v) = (%#x, %q, %v), want (%#x, %q, %v)", tc.desc, code, sym, isSym, tc.code, tc.sym, tc.isSym)
+		}
+	}
+
+	// WriteSymbols: empty, short, and long (> 255B).
+	for _, syms := range [][]Symbol{
+		nil,
+		{"a", "bb"},
+		{Symbol(strings.Repeat("s", 260)), "tail"},
+	} {
+		var w Writer
+		w.WriteSymbols(syms)
+		got, err := Unmarshal(w.Bytes())
+		if err != nil {
+			t.Fatalf("Unmarshal(WriteSymbols) error: %v", err)
+		}
+		want := make(Array, len(syms))
+		for i, s := range syms {
+			want[i] = s
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("WriteSymbols(%d) mismatch:\n%s", len(syms), diff)
+		}
+	}
+}
+
+func BenchmarkWriterTypedList(b *testing.B) {
+	w := NewWriter(make([]byte, 0, 128))
+	tag := []byte{0, 0, 0, 0, 0, 0, 0, 1}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		w.Reset()
+		w.WriteDescriptorCode(0x14)
+		pos := w.BeginList()
+		w.WriteUint32(0)
+		w.WriteUint32(42)
+		w.WriteBinary(tag)
+		w.WriteUint32(0)
+		w.WriteBool(false)
+		w.EndList(pos, 5)
+	}
+}
+
+func BenchmarkWriterMap(b *testing.B) {
+	m := Map{
+		{Key: Symbol("x-opt-sequence-number"), Value: int64(12345)},
+		{Key: Symbol("x-opt-enqueued-time"), Value: time.UnixMilli(1735689600000).UTC()},
+		{Key: Symbol("x-opt-locked-until"), Value: time.UnixMilli(1735689660000).UTC()},
+	}
+	w := NewWriter(make([]byte, 0, 256))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		w.Reset()
+		if err := w.WriteMap(m); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReaderSkip(b *testing.B) {
+	var w Writer
+	w.WriteDescriptorCode(0x75)
+	w.WriteBinary(make([]byte, 4096))
+	raw := w.Bytes()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		r := NewReader(raw)
+		if err := r.Skip(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

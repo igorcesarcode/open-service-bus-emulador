@@ -16,7 +16,7 @@ import (
 // HTTP wraps h so that each request is a server span with its route, method
 // and status, and counts in the request metrics. The route is the pattern of
 // the mux that served it, so paths with ids do not multiply the series.
-// Off, it returns h itself.
+// When telemetry is off, each request passes directly to h.
 func HTTP(h http.Handler, component string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !Enabled() {

@@ -61,6 +61,25 @@ var symbolicCodes = map[encoding.Symbol]uint64{
 	"amqp:sasl-challenge:list":  codeSASLChallenge,
 	"amqp:sasl-response:list":   codeSASLResponse,
 	"amqp:sasl-outcome:list":    codeSASLOutcome,
+
+	// Part 3: message section symbolic descriptors.
+	"amqp:header:list":                codeHeader,
+	"amqp:delivery-annotations:map":   codeDeliveryAnnotations,
+	"amqp:message-annotations:map":    codeMessageAnnotations,
+	"amqp:properties:list":            codeProperties,
+	"amqp:application-properties:map": codeApplicationProperties,
+	"amqp:data:binary":                codeData,
+	"amqp:amqp-sequence:list":         codeAMQPSequence,
+	"amqp:amqp-value:*":               codeAMQPValue,
+	"amqp:footer:map":                 codeFooter,
+}
+
+func resolveDescriptor(code uint64, sym encoding.Symbol, isSym bool) (uint64, bool) {
+	if !isSym {
+		return code, true
+	}
+	c, ok := symbolicCodes[sym]
+	return c, ok
 }
 
 // DescriptorCode returns the numeric code of a descriptor, resolving
@@ -329,30 +348,144 @@ func (*Flow) isBody() {}
 
 // MarshalAMQP implements encoding.Marshaler.
 func (fl *Flow) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeFlow,
-		fl.NextIncomingID, fl.IncomingWindow, fl.NextOutgoingID, fl.OutgoingWindow,
-		fl.Handle, fl.DeliveryCount, fl.LinkCredit, fl.Available,
-		falseAsNull(fl.Drain), falseAsNull(fl.Echo), fl.Properties))
+	n := 4
+	switch {
+	case fl.Properties != nil:
+		n = 11
+	case fl.Echo:
+		n = 10
+	case fl.Drain:
+		n = 9
+	case fl.Available != nil:
+		n = 8
+	case fl.LinkCredit != nil:
+		n = 7
+	case fl.DeliveryCount != nil:
+		n = 6
+	case fl.Handle != nil:
+		n = 5
+	}
+	w.WriteDescriptorCode(codeFlow)
+	m := w.BeginList()
+	if fl.NextIncomingID != nil {
+		w.WriteUint32(*fl.NextIncomingID)
+	} else {
+		w.WriteNull()
+	}
+	w.WriteUint32(fl.IncomingWindow)
+	w.WriteUint32(fl.NextOutgoingID)
+	w.WriteUint32(fl.OutgoingWindow)
+	if n > 4 {
+		writeOptUint32(w, fl.Handle)
+	}
+	if n > 5 {
+		writeOptUint32(w, fl.DeliveryCount)
+	}
+	if n > 6 {
+		writeOptUint32(w, fl.LinkCredit)
+	}
+	if n > 7 {
+		writeOptUint32(w, fl.Available)
+	}
+	if n > 8 {
+		writeOptBool(w, fl.Drain)
+	}
+	if n > 9 {
+		writeOptBool(w, fl.Echo)
+	}
+	if n > 10 {
+		if err := w.WriteMap(fl.Properties); err != nil {
+			return err
+		}
+	}
+	w.EndList(m, n)
+	return nil
 }
 
-func decodeFlow(v any) (*Flow, error) {
-	f, err := newFields("flow", v)
+func decodeFlowReader(r *encoding.Reader) (*Flow, error) {
+	sub, count, err := r.ReadListHeader()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("flow: %w", err)
 	}
-	return &Flow{
-		NextIncomingID: f.uint32Ptr(0),
-		IncomingWindow: f.uint32(1),
-		NextOutgoingID: f.uint32(2),
-		OutgoingWindow: f.uint32(3),
-		Handle:         f.uint32Ptr(4),
-		DeliveryCount:  f.uint32Ptr(5),
-		LinkCredit:     f.uint32Ptr(6),
-		Available:      f.uint32Ptr(7),
-		Drain:          f.bool(8),
-		Echo:           f.bool(9),
-		Properties:     f.fieldsMap(10),
-	}, f.err
+	fl := &Flow{}
+	for i := range count {
+		switch i {
+		case 0:
+			if v, ok, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("flow: field 0: %w", err)
+			} else if ok {
+				fl.NextIncomingID = &v
+			}
+		case 1:
+			if v, _, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("flow: field 1: %w", err)
+			} else {
+				fl.IncomingWindow = v
+			}
+		case 2:
+			if v, _, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("flow: field 2: %w", err)
+			} else {
+				fl.NextOutgoingID = v
+			}
+		case 3:
+			if v, _, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("flow: field 3: %w", err)
+			} else {
+				fl.OutgoingWindow = v
+			}
+		case 4:
+			if v, ok, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("flow: field 4: %w", err)
+			} else if ok {
+				fl.Handle = &v
+			}
+		case 5:
+			if v, ok, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("flow: field 5: %w", err)
+			} else if ok {
+				fl.DeliveryCount = &v
+			}
+		case 6:
+			if v, ok, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("flow: field 6: %w", err)
+			} else if ok {
+				fl.LinkCredit = &v
+			}
+		case 7:
+			if v, ok, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("flow: field 7: %w", err)
+			} else if ok {
+				fl.Available = &v
+			}
+		case 8:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("flow: field 8: %w", err)
+			} else {
+				fl.Drain = v
+			}
+		case 9:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("flow: field 9: %w", err)
+			} else {
+				fl.Echo = v
+			}
+		case 10:
+			if m, err := sub.ReadOptionalMap(); err != nil {
+				return nil, fmt.Errorf("flow: field 10: %w", err)
+			} else {
+				fl.Properties = m
+			}
+		default:
+			if err := sub.Skip(); err != nil {
+				return nil, fmt.Errorf("flow: field %d: %w", i, err)
+			}
+		}
+	}
+	if sub.Len() != 0 {
+		return nil, fmt.Errorf("flow: %d unread bytes in list", sub.Len())
+	}
+	return fl, nil
 }
 
 // Transfer carries one frame of a message over a link. Payload holds the
@@ -377,37 +510,164 @@ func (*Transfer) isBody() {}
 
 // MarshalAMQP implements encoding.Marshaler. The payload is not included.
 func (t *Transfer) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeTransfer,
-		t.Handle, t.DeliveryID, t.DeliveryTag, t.MessageFormat,
-		falseAsNull(t.Settled), falseAsNull(t.More), t.ReceiverSettleMode,
-		stateValue(t.State), falseAsNull(t.Resume), falseAsNull(t.Aborted),
-		falseAsNull(t.Batchable)))
+	n := 1
+	switch {
+	case t.Batchable:
+		n = 11
+	case t.Aborted:
+		n = 10
+	case t.Resume:
+		n = 9
+	case t.State != nil:
+		n = 8
+	case t.ReceiverSettleMode != nil:
+		n = 7
+	case t.More:
+		n = 6
+	case t.Settled:
+		n = 5
+	case t.MessageFormat != nil:
+		n = 4
+	case t.DeliveryTag != nil:
+		n = 3
+	case t.DeliveryID != nil:
+		n = 2
+	}
+	w.WriteDescriptorCode(codeTransfer)
+	m := w.BeginList()
+	w.WriteUint32(t.Handle)
+	if n > 1 {
+		writeOptUint32(w, t.DeliveryID)
+	}
+	if n > 2 {
+		if t.DeliveryTag != nil {
+			w.WriteBinary(t.DeliveryTag)
+		} else {
+			w.WriteNull()
+		}
+	}
+	if n > 3 {
+		writeOptUint32(w, t.MessageFormat)
+	}
+	if n > 4 {
+		writeOptBool(w, t.Settled)
+	}
+	if n > 5 {
+		writeOptBool(w, t.More)
+	}
+	if n > 6 {
+		if t.ReceiverSettleMode != nil {
+			w.WriteUbyte(*t.ReceiverSettleMode)
+		} else {
+			w.WriteNull()
+		}
+	}
+	if n > 7 {
+		if t.State != nil {
+			if err := t.State.MarshalAMQP(w); err != nil {
+				return err
+			}
+		} else {
+			w.WriteNull()
+		}
+	}
+	if n > 8 {
+		writeOptBool(w, t.Resume)
+	}
+	if n > 9 {
+		writeOptBool(w, t.Aborted)
+	}
+	if n > 10 {
+		writeOptBool(w, t.Batchable)
+	}
+	w.EndList(m, n)
+	return nil
 }
 
-func decodeTransfer(v any) (*Transfer, error) {
-	f, err := newFields("transfer", v)
+func decodeTransferReader(r *encoding.Reader) (*Transfer, error) {
+	sub, count, err := r.ReadListHeader()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("transfer: %w", err)
 	}
-	t := &Transfer{
-		Handle:             f.uint32(0),
-		DeliveryID:         f.uint32Ptr(1),
-		DeliveryTag:        f.binary(2),
-		MessageFormat:      f.uint32Ptr(3),
-		Settled:            f.bool(4),
-		More:               f.bool(5),
-		ReceiverSettleMode: f.uint8Ptr(6),
-		Resume:             f.bool(8),
-		Aborted:            f.bool(9),
-		Batchable:          f.bool(10),
-	}
-	if f.err != nil {
-		return nil, f.err
-	}
-	if f.present(7) {
-		if t.State, err = DecodeDeliveryState(f.at(7)); err != nil {
-			return nil, err
+	t := &Transfer{}
+	for i := range count {
+		switch i {
+		case 0:
+			if v, _, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("transfer: field 0: %w", err)
+			} else {
+				t.Handle = v
+			}
+		case 1:
+			if v, ok, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("transfer: field 1: %w", err)
+			} else if ok {
+				t.DeliveryID = &v
+			}
+		case 2:
+			if b, _, err := sub.ReadOptionalBinary(); err != nil {
+				return nil, fmt.Errorf("transfer: field 2: %w", err)
+			} else {
+				t.DeliveryTag = b
+			}
+		case 3:
+			if v, ok, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("transfer: field 3: %w", err)
+			} else if ok {
+				t.MessageFormat = &v
+			}
+		case 4:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("transfer: field 4: %w", err)
+			} else {
+				t.Settled = v
+			}
+		case 5:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("transfer: field 5: %w", err)
+			} else {
+				t.More = v
+			}
+		case 6:
+			if v, ok, err := sub.ReadOptionalUint8(); err != nil {
+				return nil, fmt.Errorf("transfer: field 6: %w", err)
+			} else if ok {
+				t.ReceiverSettleMode = &v
+			}
+		case 7:
+			if !sub.PeekNull() {
+				st, err := decodeDeliveryStateReader(&sub)
+				if err != nil {
+					return nil, err
+				}
+				t.State = st
+			}
+		case 8:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("transfer: field 8: %w", err)
+			} else {
+				t.Resume = v
+			}
+		case 9:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("transfer: field 9: %w", err)
+			} else {
+				t.Aborted = v
+			}
+		case 10:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("transfer: field 10: %w", err)
+			} else {
+				t.Batchable = v
+			}
+		default:
+			if err := sub.Skip(); err != nil {
+				return nil, fmt.Errorf("transfer: field %d: %w", i, err)
+			}
 		}
+	}
+	if sub.Len() != 0 {
+		return nil, fmt.Errorf("transfer: %d unread bytes in list", sub.Len())
 	}
 	return t, nil
 }
@@ -426,30 +686,97 @@ func (*Disposition) isBody() {}
 
 // MarshalAMQP implements encoding.Marshaler.
 func (d *Disposition) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeDisposition,
-		bool(d.Role), d.First, d.Last, falseAsNull(d.Settled), stateValue(d.State),
-		falseAsNull(d.Batchable)))
+	n := 2
+	switch {
+	case d.Batchable:
+		n = 6
+	case d.State != nil:
+		n = 5
+	case d.Settled:
+		n = 4
+	case d.Last != nil:
+		n = 3
+	}
+	w.WriteDescriptorCode(codeDisposition)
+	m := w.BeginList()
+	w.WriteBool(bool(d.Role))
+	w.WriteUint32(d.First)
+	if n > 2 {
+		writeOptUint32(w, d.Last)
+	}
+	if n > 3 {
+		writeOptBool(w, d.Settled)
+	}
+	if n > 4 {
+		if d.State != nil {
+			if err := d.State.MarshalAMQP(w); err != nil {
+				return err
+			}
+		} else {
+			w.WriteNull()
+		}
+	}
+	if n > 5 {
+		writeOptBool(w, d.Batchable)
+	}
+	w.EndList(m, n)
+	return nil
 }
 
-func decodeDisposition(v any) (*Disposition, error) {
-	f, err := newFields("disposition", v)
+func decodeDispositionReader(r *encoding.Reader) (*Disposition, error) {
+	sub, count, err := r.ReadListHeader()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("disposition: %w", err)
 	}
-	d := &Disposition{
-		Role:      Role(f.bool(0)),
-		First:     f.uint32(1),
-		Last:      f.uint32Ptr(2),
-		Settled:   f.bool(3),
-		Batchable: f.bool(5),
-	}
-	if f.err != nil {
-		return nil, f.err
-	}
-	if f.present(4) {
-		if d.State, err = DecodeDeliveryState(f.at(4)); err != nil {
-			return nil, err
+	d := &Disposition{}
+	for i := range count {
+		switch i {
+		case 0:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("disposition: field 0: %w", err)
+			} else {
+				d.Role = Role(v)
+			}
+		case 1:
+			if v, _, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("disposition: field 1: %w", err)
+			} else {
+				d.First = v
+			}
+		case 2:
+			if v, ok, err := sub.ReadOptionalUint32(); err != nil {
+				return nil, fmt.Errorf("disposition: field 2: %w", err)
+			} else if ok {
+				d.Last = &v
+			}
+		case 3:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("disposition: field 3: %w", err)
+			} else {
+				d.Settled = v
+			}
+		case 4:
+			if !sub.PeekNull() {
+				st, err := decodeDeliveryStateReader(&sub)
+				if err != nil {
+					return nil, err
+				}
+				d.State = st
+			}
+		case 5:
+			if v, _, err := sub.ReadOptionalBool(); err != nil {
+				return nil, fmt.Errorf("disposition: field 5: %w", err)
+			} else {
+				d.Batchable = v
+			}
+		default:
+			if err := sub.Skip(); err != nil {
+				return nil, fmt.Errorf("disposition: field %d: %w", i, err)
+			}
 		}
+	}
+	if sub.Len() != 0 {
+		return nil, fmt.Errorf("disposition: %d unread bytes in list", sub.Len())
 	}
 	return d, nil
 }
@@ -537,7 +864,101 @@ func (e *Error) Error() string {
 
 // MarshalAMQP implements encoding.Marshaler.
 func (e *Error) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeError, e.Condition, e.Description, e.Info))
+	n := 0
+	switch {
+	case e.Info != nil:
+		n = 3
+	case e.Description != "":
+		n = 2
+	case e.Condition != "":
+		n = 1
+	}
+	w.WriteDescriptorCode(codeError)
+	m := w.BeginList()
+	if n > 0 {
+		if e.Condition != "" {
+			w.WriteSymbol(e.Condition)
+		} else {
+			w.WriteNull()
+		}
+	}
+	if n > 1 {
+		if e.Description != "" {
+			if err := w.WriteString(e.Description); err != nil {
+				return err
+			}
+		} else {
+			w.WriteNull()
+		}
+	}
+	if n > 2 {
+		if err := w.WriteMap(e.Info); err != nil {
+			return err
+		}
+	}
+	w.EndList(m, n)
+	return nil
+}
+
+func decodeErrorReader(r *encoding.Reader) (*Error, error) {
+	code, sym, isSym, err := r.ReadDescriptor()
+	if err != nil {
+		return nil, fmt.Errorf("error: %w", err)
+	}
+	if dc, ok := resolveDescriptor(code, sym, isSym); !ok || dc != codeError {
+		return nil, fmt.Errorf("error: unexpected descriptor %v", code)
+	}
+	sub, count, err := r.ReadListHeader()
+	if err != nil {
+		return nil, fmt.Errorf("error: %w", err)
+	}
+	e := &Error{}
+	for i := range count {
+		switch i {
+		case 0:
+			if v, _, err := sub.ReadOptionalSymbol(); err != nil {
+				return nil, fmt.Errorf("error: field 0: %w", err)
+			} else {
+				e.Condition = v
+			}
+		case 1:
+			if v, _, err := sub.ReadOptionalString(); err != nil {
+				return nil, fmt.Errorf("error: field 1: %w", err)
+			} else {
+				e.Description = v
+			}
+		case 2:
+			if m, err := sub.ReadOptionalMap(); err != nil {
+				return nil, fmt.Errorf("error: field 2: %w", err)
+			} else {
+				e.Info = m
+			}
+		default:
+			if err := sub.Skip(); err != nil {
+				return nil, fmt.Errorf("error: field %d: %w", i, err)
+			}
+		}
+	}
+	if sub.Len() != 0 {
+		return nil, fmt.Errorf("error: %d unread bytes in list", sub.Len())
+	}
+	return e, nil
+}
+
+func writeOptUint32(w *encoding.Writer, p *uint32) {
+	if p != nil {
+		w.WriteUint32(*p)
+	} else {
+		w.WriteNull()
+	}
+}
+
+func writeOptBool(w *encoding.Writer, v bool) {
+	if v {
+		w.WriteBool(true)
+	} else {
+		w.WriteNull()
+	}
 }
 
 func decodeError(v any) (*Error, error) {
@@ -570,58 +991,62 @@ func falseAsNull(b bool) any {
 // for transfers, by the message payload.
 func Decode(body []byte) (Body, error) {
 	r := encoding.NewReader(body)
-	v, err := r.Read()
+	rawCode, sym, isSym, err := r.ReadDescriptor()
 	if err != nil {
 		return nil, err
 	}
-	d, ok := v.(encoding.Described)
+	code, ok := resolveDescriptor(rawCode, sym, isSym)
 	if !ok {
-		return nil, fmt.Errorf("frame body is %T, want described type", v)
-	}
-	code, ok := DescriptorCode(d.Descriptor)
-	if !ok {
-		return nil, fmt.Errorf("unknown frame descriptor %v", d.Descriptor)
+		return nil, fmt.Errorf("unknown frame descriptor %v", sym)
 	}
 	var b Body
 	switch code {
-	case codeOpen:
-		b, err = decodeOpen(d.Value)
-	case codeBegin:
-		b, err = decodeBegin(d.Value)
-	case codeAttach:
-		b, err = decodeAttach(d.Value)
-	case codeFlow:
-		b, err = decodeFlow(d.Value)
 	case codeTransfer:
 		var t *Transfer
-		if t, err = decodeTransfer(d.Value); err == nil {
+		if t, err = decodeTransferReader(r); err == nil {
 			t.Payload = r.Remaining()
 			return t, nil
 		}
+		return nil, err
 	case codeDisposition:
-		b, err = decodeDisposition(d.Value)
-	case codeDetach:
-		b, err = decodeDetach(d.Value)
-	case codeEnd:
-		var e *Error
-		if e, err = decodeErrorOnly("end", d.Value); err == nil {
-			b = &End{Error: e}
-		}
-	case codeClose:
-		var e *Error
-		if e, err = decodeErrorOnly("close", d.Value); err == nil {
-			b = &Close{Error: e}
-		}
-	case codeSASLMechanisms:
-		b, err = decodeSASLMechanisms(d.Value)
-	case codeSASLInit:
-		b, err = decodeSASLInit(d.Value)
-	case codeSASLResponse:
-		b, err = decodeSASLResponse(d.Value)
-	case codeSASLOutcome:
-		b, err = decodeSASLOutcome(d.Value)
+		b, err = decodeDispositionReader(r)
+	case codeFlow:
+		b, err = decodeFlowReader(r)
 	default:
-		return nil, fmt.Errorf("unexpected frame descriptor 0x%x", code)
+		val, rerr := r.Read()
+		if rerr != nil {
+			return nil, rerr
+		}
+		switch code {
+		case codeOpen:
+			b, err = decodeOpen(val)
+		case codeBegin:
+			b, err = decodeBegin(val)
+		case codeAttach:
+			b, err = decodeAttach(val)
+		case codeDetach:
+			b, err = decodeDetach(val)
+		case codeEnd:
+			var e *Error
+			if e, err = decodeErrorOnly("end", val); err == nil {
+				b = &End{Error: e}
+			}
+		case codeClose:
+			var e *Error
+			if e, err = decodeErrorOnly("close", val); err == nil {
+				b = &Close{Error: e}
+			}
+		case codeSASLMechanisms:
+			b, err = decodeSASLMechanisms(val)
+		case codeSASLInit:
+			b, err = decodeSASLInit(val)
+		case codeSASLResponse:
+			b, err = decodeSASLResponse(val)
+		case codeSASLOutcome:
+			b, err = decodeSASLOutcome(val)
+		default:
+			return nil, fmt.Errorf("unexpected frame descriptor 0x%x", code)
+		}
 	}
 	if err != nil {
 		return nil, err

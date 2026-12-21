@@ -33,6 +33,15 @@ type MessageHandler interface {
 	HandleMessage(ctx context.Context, d *Delivery) frames.DeliveryState
 }
 
+// BatchMessageHandler is an optional interface a MessageHandler may implement
+// to process multiple buffered deliveries on a receiving link in strict
+// delivery order in a single call. The returned slice must have the same
+// length as ds; nil entries default to *frames.Accepted.
+type BatchMessageHandler interface {
+	MessageHandler
+	HandleMessages(ctx context.Context, ds []*Delivery) []frames.DeliveryState
+}
+
 // MessageHandlerFunc adapts a function to MessageHandler.
 type MessageHandlerFunc func(ctx context.Context, d *Delivery) frames.DeliveryState
 
@@ -67,4 +76,31 @@ func (d *Delivery) Link() *ReceiverLink { return d.link }
 // Message decodes the payload.
 func (d *Delivery) Message() (*frames.Message, error) {
 	return frames.UnmarshalMessage(d.Payload)
+}
+
+// OutboundMessage is one message submitted to SenderLink.SendBatch.
+type OutboundMessage struct {
+	Payload []byte
+	Opts    SendOptions
+}
+
+// SettlementEvent is one terminal delivery outcome reported by the peer on a
+// SenderLink and passed to SenderLink.OnSettleBatch.
+type SettlementEvent struct {
+	DeliveryID uint32
+	Tag        []byte
+	State      frames.DeliveryState
+	// Settled reports whether the peer already settled the delivery
+	// (receiver-settle-mode first). When false, the handler must answer
+	// via SenderLink.ReplyDispositions or Session.ReplyDispositions.
+	Settled bool
+}
+
+// SettlementReply is the final outcome sent back to the peer for an
+// unsettled SettlementEvent.
+type SettlementReply struct {
+	DeliveryID uint32
+	State      frames.DeliveryState
+	// Unsettled, when true, sends Settled=false instead of Settled=true.
+	Unsettled bool
 }

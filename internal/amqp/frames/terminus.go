@@ -144,33 +144,74 @@ func (*Rejected) isDeliveryState() {}
 func (*Released) isDeliveryState() {}
 func (*Modified) isDeliveryState() {}
 
+var (
+	encodedAccepted = []byte{0x00, 0x53, codeAccepted, 0x45}
+	encodedReleased = []byte{0x00, 0x53, codeReleased, 0x45}
+)
+
 // MarshalAMQP implements encoding.Marshaler.
 func (s *Received) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(encoding.Described{
-		Descriptor: uint64(codeReceived),
-		Value:      []any{s.SectionNumber, s.SectionOffset},
-	})
+	w.WriteDescriptorCode(codeReceived)
+	m := w.BeginList()
+	w.WriteUint32(s.SectionNumber)
+	w.WriteUint64(s.SectionOffset)
+	w.EndList(m, 2)
+	return nil
 }
 
 // MarshalAMQP implements encoding.Marshaler.
 func (*Accepted) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeAccepted))
+	w.WriteRaw(encodedAccepted)
+	return nil
 }
 
 // MarshalAMQP implements encoding.Marshaler.
 func (s *Rejected) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeRejected, s.Error))
+	w.WriteDescriptorCode(codeRejected)
+	m := w.BeginList()
+	if s.Error != nil {
+		if err := s.Error.MarshalAMQP(w); err != nil {
+			return err
+		}
+		w.EndList(m, 1)
+	} else {
+		w.EndList(m, 0)
+	}
+	return nil
 }
 
 // MarshalAMQP implements encoding.Marshaler.
 func (*Released) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeReleased))
+	w.WriteRaw(encodedReleased)
+	return nil
 }
 
 // MarshalAMQP implements encoding.Marshaler.
 func (s *Modified) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeModified,
-		falseAsNull(s.DeliveryFailed), falseAsNull(s.UndeliverableHere), s.MessageAnnotations))
+	n := 0
+	switch {
+	case s.MessageAnnotations != nil:
+		n = 3
+	case s.UndeliverableHere:
+		n = 2
+	case s.DeliveryFailed:
+		n = 1
+	}
+	w.WriteDescriptorCode(codeModified)
+	m := w.BeginList()
+	if n > 0 {
+		writeOptBool(w, s.DeliveryFailed)
+	}
+	if n > 1 {
+		writeOptBool(w, s.UndeliverableHere)
+	}
+	if n > 2 {
+		if err := w.WriteMap(s.MessageAnnotations); err != nil {
+			return err
+		}
+	}
+	w.EndList(m, n)
+	return nil
 }
 
 // stateValue returns s as an encodable value, or nil for no state.
@@ -179,6 +220,153 @@ func stateValue(s DeliveryState) any {
 		return nil
 	}
 	return s
+}
+
+func decodeDeliveryStateReader(r *encoding.Reader) (DeliveryState, error) {
+	rawCode, sym, isSym, err := r.ReadDescriptor()
+	if err != nil {
+		return nil, fmt.Errorf("delivery state: %w", err)
+	}
+	code, ok := resolveDescriptor(rawCode, sym, isSym)
+	if !ok {
+		return nil, fmt.Errorf("unknown delivery state descriptor %v", sym)
+	}
+	sub, count, err := r.ReadListHeader()
+	if err != nil {
+		return nil, fmt.Errorf("delivery state: %w", err)
+	}
+	var res DeliveryState
+	switch code {
+	case codeAccepted:
+		res = &Accepted{}
+		for range count {
+			if err := sub.Skip(); err != nil {
+				return nil, err
+			}
+		}
+	case codeReleased:
+		res = &Released{}
+		for range count {
+			if err := sub.Skip(); err != nil {
+				return nil, err
+			}
+		}
+	case codeReceived:
+		st := &Received{}
+		for i := range count {
+			switch i {
+			case 0:
+				if v, _, err := sub.ReadOptionalUint32(); err != nil {
+					return nil, err
+				} else {
+					st.SectionNumber = v
+				}
+			case 1:
+				if v, _, err := sub.ReadOptionalUint64(); err != nil {
+					return nil, err
+				} else {
+					st.SectionOffset = v
+				}
+			default:
+				if err := sub.Skip(); err != nil {
+					return nil, err
+				}
+			}
+		}
+		res = st
+	case codeRejected:
+		st := &Rejected{}
+		for i := range count {
+			if i == 0 && !sub.PeekNull() {
+				e, err := decodeErrorReader(&sub)
+				if err != nil {
+					return nil, err
+				}
+				st.Error = e
+			} else if i > 0 {
+				if err := sub.Skip(); err != nil {
+					return nil, err
+				}
+			}
+		}
+		res = st
+	case codeModified:
+		st := &Modified{}
+		for i := range count {
+			switch i {
+			case 0:
+				if v, _, err := sub.ReadOptionalBool(); err != nil {
+					return nil, err
+				} else {
+					st.DeliveryFailed = v
+				}
+			case 1:
+				if v, _, err := sub.ReadOptionalBool(); err != nil {
+					return nil, err
+				} else {
+					st.UndeliverableHere = v
+				}
+			case 2:
+				if m, err := sub.ReadOptionalMap(); err != nil {
+					return nil, err
+				} else {
+					st.MessageAnnotations = m
+				}
+			default:
+				if err := sub.Skip(); err != nil {
+					return nil, err
+				}
+			}
+		}
+		res = st
+	case codeDeclared:
+		st := &Declared{}
+		for i := range count {
+			if i == 0 {
+				if b, _, err := sub.ReadOptionalBinary(); err != nil {
+					return nil, err
+				} else {
+					st.TxnID = b
+				}
+			} else {
+				if err := sub.Skip(); err != nil {
+					return nil, err
+				}
+			}
+		}
+		res = st
+	case codeTransactionalState:
+		st := &TransactionalState{}
+		for i := range count {
+			switch i {
+			case 0:
+				if b, _, err := sub.ReadOptionalBinary(); err != nil {
+					return nil, err
+				} else {
+					st.TxnID = b
+				}
+			case 1:
+				if !sub.PeekNull() {
+					out, err := decodeDeliveryStateReader(&sub)
+					if err != nil {
+						return nil, err
+					}
+					st.Outcome = out
+				}
+			default:
+				if err := sub.Skip(); err != nil {
+					return nil, err
+				}
+			}
+		}
+		res = st
+	default:
+		return nil, fmt.Errorf("unknown delivery state descriptor 0x%x", code)
+	}
+	if sub.Len() != 0 {
+		return nil, fmt.Errorf("delivery state: %d unread bytes in list", sub.Len())
+	}
+	return res, nil
 }
 
 // DecodeDeliveryState decodes a described delivery state.

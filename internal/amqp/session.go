@@ -24,6 +24,7 @@ type Session struct {
 	nextDeliveryID       uint32
 	remoteIncomingWindow uint32
 	maxRemoteWindow      uint32
+	nextDynamic          uint64
 
 	linksIn  map[uint32]linkEndpoint // keyed by the peer's handle
 	linksOut map[uint32]linkEndpoint // keyed by our handle
@@ -83,6 +84,97 @@ func (s *Session) ReplyLink(replyTo string) *SenderLink {
 	return s.byName[replyTo]
 }
 
+// RetireDelivery removes a previously unsettled outgoing delivery ID from
+// tracking (for example, once a transaction that enlisted its settlement has
+// committed). Safe to call from any goroutine.
+func (s *Session) RetireDelivery(deliveryID uint32) {
+	s.conn.postNonBlocking(func() {
+		delete(s.unsettledOut, deliveryID)
+	})
+}
+
+// RetireDeliveries removes multiple delivery IDs from unsettled tracking.
+// Safe to call from any goroutine.
+func (s *Session) RetireDeliveries(deliveryIDs []uint32) {
+	if len(deliveryIDs) == 0 {
+		return
+	}
+	ids := append([]uint32(nil), deliveryIDs...)
+	s.conn.postNonBlocking(func() {
+		for _, id := range ids {
+			delete(s.unsettledOut, id)
+		}
+	})
+}
+
+// ReplyDispositions sends final settled dispositions for a batch of unsettled
+// peer outcomes, coalescing contiguous identical simple outcomes (such as
+// Accepted) into ranged Disposition frames. Safe to call from any goroutine.
+func (s *Session) ReplyDispositions(replies []SettlementReply) {
+	if len(replies) == 0 {
+		return
+	}
+	cp := append([]SettlementReply(nil), replies...)
+	s.conn.postNonBlocking(func() {
+		if err := s.writeDispositionReplies(cp); err != nil {
+			s.conn.shutdown(NewError(CondInternalError, err.Error()))
+		}
+	})
+}
+
+func (s *Session) writeDispositionReplies(replies []SettlementReply) error {
+	for i := 0; i < len(replies); {
+		first := replies[i].DeliveryID
+		last := first
+		st := replies[i].State
+		unsettled := replies[i].Unsettled
+		if isSimpleCoalesceableState(st) {
+			j := i + 1
+			for j < len(replies) && replies[j].DeliveryID == last+1 && replies[j].Unsettled == unsettled && sameSimpleState(st, replies[j].State) {
+				last = replies[j].DeliveryID
+				j++
+			}
+			i = j
+		} else {
+			i++
+		}
+		var lastPtr *uint32
+		if last != first {
+			lastPtr = &last
+		}
+		if err := s.write(&frames.Disposition{
+			Role:    frames.RoleSender,
+			First:   first,
+			Last:    lastPtr,
+			Settled: !unsettled,
+			State:   st,
+		}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isSimpleCoalesceableState(st frames.DeliveryState) bool {
+	switch st.(type) {
+	case *frames.Accepted, *frames.Released:
+		return true
+	}
+	return false
+}
+
+func sameSimpleState(a, b frames.DeliveryState) bool {
+	switch a.(type) {
+	case *frames.Accepted:
+		_, ok := b.(*frames.Accepted)
+		return ok
+	case *frames.Released:
+		_, ok := b.(*frames.Released)
+		return ok
+	}
+	return false
+}
+
 func (s *Session) write(body frames.Body, payload []byte) error {
 	return s.conn.writeFrame(frames.TypeAMQP, s.outChannel, body, payload)
 }
@@ -138,15 +230,23 @@ func (s *Session) unregister(e linkEndpoint) {
 	l := e.base()
 	delete(s.linksIn, l.remoteHandle)
 	delete(s.linksOut, l.handle)
-	if sl, ok := e.(*SenderLink); ok && sl.target != nil {
-		s.mu.Lock()
-		if s.byTarget[sl.target.Address] == sl {
-			delete(s.byTarget, sl.target.Address)
+	if sl, ok := e.(*SenderLink); ok {
+		sl.detachedAtomic.Store(true)
+		for id, o := range s.unsettledOut {
+			if o.link == sl {
+				delete(s.unsettledOut, id)
+			}
 		}
-		if s.byName[sl.name] == sl {
-			delete(s.byName, sl.name)
+		if sl.target != nil {
+			s.mu.Lock()
+			if s.byTarget[sl.target.Address] == sl {
+				delete(s.byTarget, sl.target.Address)
+			}
+			if s.byName[sl.name] == sl {
+				delete(s.byName, sl.name)
+			}
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
 	}
 	l.cancel()
 }
@@ -212,7 +312,11 @@ func (s *Session) attachReceiver(r *ReceiverLink) error {
 func (s *Session) attachSender(sl *SenderLink) error {
 	l := sl.link
 	sl.source = cloneSource(l.remote.Source)
-	sl.target = l.remote.Target
+	sl.target = cloneTarget(l.remote.Target)
+	if sl.target != nil && sl.target.Dynamic && sl.target.Address == "" {
+		s.nextDynamic++
+		sl.target.Address = fmt.Sprintf("dynamic-%d-%d", s.outChannel, s.nextDynamic)
+	}
 	err := s.conn.server.Handler.AttachSender(l.ctx, sl)
 	if errors.Is(err, ErrAttachPending) {
 		// The handler answers later through CompleteAttach. Reserve the
@@ -258,6 +362,14 @@ func cloneSource(src *frames.Source) *frames.Source {
 	}
 	c := *src
 	c.Filter = append(c.Filter[:0:0], src.Filter...)
+	return &c
+}
+
+func cloneTarget(dst *frames.Target) *frames.Target {
+	if dst == nil {
+		return nil
+	}
+	c := *dst
 	return &c
 }
 
@@ -346,6 +458,20 @@ func (s *Session) handleTransfer(t *frames.Transfer) error {
 	return r.handleTransfer(t)
 }
 
+// isTerminalState reports whether st is a terminal delivery outcome.
+// Non-terminal states such as *frames.Received (or a TransactionalState
+// without a terminal outcome) must not retire or settle an unsettled delivery.
+func isTerminalState(st frames.DeliveryState) bool {
+	switch st := st.(type) {
+	case *frames.Accepted, *frames.Rejected, *frames.Released, *frames.Modified:
+		return true
+	case *frames.TransactionalState:
+		return st.Outcome != nil && isTerminalState(st.Outcome)
+	default:
+		return false
+	}
+}
+
 func (s *Session) handleDisposition(d *frames.Disposition) error {
 	last := d.First
 	if d.Last != nil {
@@ -359,9 +485,54 @@ func (s *Session) handleDisposition(d *frames.Disposition) error {
 		// second. Nothing remains to track for them.
 		return nil
 	}
+	if d.State == nil || !isTerminalState(d.State) {
+		if d.Settled {
+			for id := d.First; ; id++ {
+				delete(s.unsettledOut, id)
+				if id == last {
+					break
+				}
+			}
+		}
+		return nil
+	}
+
+	_, isTxn := d.State.(*frames.TransactionalState)
+	var (
+		batchLink   *SenderLink
+		batchEvents []SettlementEvent
+	)
+	flushBatch := func() {
+		if len(batchEvents) > 0 && batchLink != nil {
+			batchLink.OnSettleBatch(batchEvents)
+			batchEvents = nil
+			batchLink = nil
+		}
+	}
+
 	for id := d.First; ; id++ {
 		if o, ok := s.unsettledOut[id]; ok {
-			if err := s.settleOutgoing(id, o, d); err != nil {
+			// Retain unsettled entry across transactional dispositions so that
+			// if the transaction rolls back (or enlistment is rejected), a
+			// subsequent disposition for id still finds the delivery. Callers
+			// retire committed deliveries via Session.RetireDelivery /
+			// RetireDeliveries, or on link detach.
+			if !isTxn {
+				delete(s.unsettledOut, id)
+			}
+			if o.link != nil && o.link.OnSettleBatch != nil {
+				if batchLink != nil && batchLink != o.link {
+					flushBatch()
+				}
+				batchLink = o.link
+				batchEvents = append(batchEvents, SettlementEvent{
+					DeliveryID: id,
+					Tag:        o.tag,
+					State:      d.State,
+					Settled:    d.Settled,
+				})
+			} else if err := s.settleOutgoingSingle(id, o, d); err != nil {
+				flushBatch()
 				return err
 			}
 		}
@@ -369,19 +540,13 @@ func (s *Session) handleDisposition(d *frames.Disposition) error {
 			break
 		}
 	}
+	flushBatch()
 	return nil
 }
 
-// settleOutgoing processes the peer's disposition of a delivery this side
-// sent. Without a terminal state there is nothing to do yet.
-func (s *Session) settleOutgoing(id uint32, o *outgoing, d *frames.Disposition) error {
-	if d.State == nil {
-		if d.Settled {
-			delete(s.unsettledOut, id)
-		}
-		return nil
-	}
-	delete(s.unsettledOut, id)
+// settleOutgoingSingle processes the peer's terminal disposition for a
+// delivery using the legacy per-delivery OnSettle callback (or no callback).
+func (s *Session) settleOutgoingSingle(id uint32, o *outgoing, d *frames.Disposition) error {
 	if d.Settled {
 		// Receiver settle mode first: the outcome is final.
 		if o.onSettle != nil {
@@ -397,9 +562,7 @@ func (s *Session) settleOutgoing(id uint32, o *outgoing, d *frames.Disposition) 
 	var once sync.Once
 	o.onSettle(d.State, func(final frames.DeliveryState) {
 		once.Do(func() {
-			// settle may run on the frame loop itself, where a synchronous
-			// post would deadlock.
-			go s.conn.post(func() {
+			s.conn.postNonBlocking(func() {
 				if err := s.write(&frames.Disposition{Role: frames.RoleSender, First: id, Settled: true, State: final}, nil); err != nil {
 					s.conn.shutdown(NewError(CondInternalError, err.Error()))
 				}
