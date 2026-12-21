@@ -3,6 +3,7 @@ package admin
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -138,7 +139,7 @@ func openDescription(w *xmlWriter, name string) {
 
 func writeCounts(w *xmlWriter, c broker.Counts) {
 	w.raw(`<CountDetails xmlns:d2p1="` + countsNamespace + `">`)
-	w.int("d2p1:ActiveMessageCount", c.Active)
+	w.int("d2p1:ActiveMessageCount", c.Active+c.Deferred)
 	w.int("d2p1:DeadLetterMessageCount", c.DeadLetter)
 	w.int("d2p1:ScheduledMessageCount", c.Scheduled)
 	w.int("d2p1:TransferMessageCount", 0)
@@ -301,10 +302,17 @@ func writeValues(w *xmlWriter, name string, values filter.Values) {
 	for k := range values {
 		keys = append(keys, k)
 	}
-	sortStrings(keys)
+	slices.Sort(keys)
 	w.raw("<" + name + ">")
 	for _, k := range keys {
-		typ, text, ok := xsdValue(values[k])
+		v := values[k]
+		if v == nil {
+			w.raw(`<KeyValueOfstringanyType>`)
+			w.el("Key", k)
+			w.raw(`<Value i:nil="true"/></KeyValueOfstringanyType>`)
+			continue
+		}
+		typ, text, ok := xsdValue(v)
 		if !ok {
 			continue
 		}
@@ -317,8 +325,9 @@ func writeValues(w *xmlWriter, name string, values filter.Values) {
 	w.raw("</" + name + ">")
 }
 
-// xsdValue returns the XML schema type and text of a value, using only the
-// types both SDKs accept.
+// xsdValue returns the XML schema type and text of a value. Integers in
+// int32 range use "int" for SDK compatibility; 64-bit values outside int32
+// range use "long" so int32 parsers do not overflow.
 func xsdValue(v any) (typ, text string, ok bool) {
 	switch v := v.(type) {
 	case string:
@@ -326,16 +335,28 @@ func xsdValue(v any) (typ, text string, ok bool) {
 	case bool:
 		return "boolean", strconv.FormatBool(v), true
 	case int64:
+		if v < math.MinInt32 || v > math.MaxInt32 {
+			return "long", strconv.FormatInt(v, 10), true
+		}
 		return "int", strconv.FormatInt(v, 10), true
 	case int32:
 		return "int", strconv.FormatInt(int64(v), 10), true
 	case int:
+		if int64(v) < math.MinInt32 || int64(v) > math.MaxInt32 {
+			return "long", strconv.Itoa(v), true
+		}
 		return "int", strconv.Itoa(v), true
 	case uint32:
+		if v > math.MaxInt32 {
+			return "long", strconv.FormatUint(uint64(v), 10), true
+		}
 		return "int", strconv.FormatUint(uint64(v), 10), true
 	case uint64:
-		if v <= math.MaxInt64 {
+		if v <= math.MaxInt32 {
 			return "int", strconv.FormatUint(v, 10), true
+		}
+		if v <= math.MaxInt64 {
+			return "long", strconv.FormatUint(v, 10), true
 		}
 		return "double", strconv.FormatFloat(float64(v), 'g', -1, 64), true
 	case float64:

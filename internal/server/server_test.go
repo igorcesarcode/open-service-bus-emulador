@@ -190,6 +190,51 @@ func TestProtocolsShareThePort(t *testing.T) {
 	}
 }
 
+// TestWebSocketTrailingSlash checks that /$servicebus/websocket/ (with a
+// trailing slash) also upgrades to AMQP over WebSocket.
+func TestWebSocketTrailingSlash(t *testing.T) {
+	srv := startTestServer(t, Options{Addr: "127.0.0.1:0"})
+	ctx := testContext(t)
+	ws, _, err := websocket.Dial(ctx, "ws://"+srv.Addr().String()+"/$servicebus/websocket/", &websocket.DialOptions{
+		Subprotocols: []string{"AMQPWSB10"},
+	})
+	if err != nil {
+		t.Fatalf("websocket.Dial trailing slash error: %v", err)
+	}
+	nc := websocket.NetConn(context.Background(), ws, websocket.MessageBinary)
+	if err := sendAMQP(ctx, "", nc); err != nil {
+		t.Fatalf("sendAMQP over trailing-slash websocket error: %v", err)
+	}
+}
+
+// TestAdminSchemeAndNamespaceOverHTTPAndHTTPS checks that plain HTTP requests
+// emit http:// links, HTTPS requests preserve r.TLS and emit https:// links,
+// and $namespaceinfo reports the configured namespace name.
+func TestAdminSchemeAndNamespaceOverHTTPAndHTTPS(t *testing.T) {
+	srv := startTestServer(t, Options{Addr: "127.0.0.1:0", Namespace: "billing"})
+	addr := srv.Addr().String()
+	ctx := testContext(t)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: insecure}}
+
+	for _, scheme := range []string{"http", "https"} {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+addr+"/$namespaceinfo?api-version=2024-05", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s GET $namespaceinfo error: %v", scheme, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		s := string(body)
+		if resp.StatusCode != http.StatusOK || !strings.Contains(s, "<Name>billing</Name>") {
+			t.Errorf("%s $namespaceinfo = %d %s", scheme, resp.StatusCode, s)
+		}
+		wantPrefix := "<id>" + scheme + "://" + addr + "/$namespaceinfo"
+		if !strings.Contains(s, wantPrefix) {
+			t.Errorf("%s $namespaceinfo missing %q:\n%s", scheme, wantPrefix, s)
+		}
+	}
+}
+
 // TestWebSocketSubprotocols checks that both the final subprotocol (amqp)
 // and the one of the drafts (AMQPWSB10) carry AMQP.
 func TestWebSocketSubprotocols(t *testing.T) {

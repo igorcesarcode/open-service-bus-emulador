@@ -17,6 +17,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -228,9 +229,6 @@ func newKey() string {
 	return base64.StdEncoding.EncodeToString(b)
 }
 
-// NewKey returns a random policy key.
-func NewKey() string { return newKey() }
-
 func normScope(s string) string { return strings.ToLower(strings.Trim(s, "/")) }
 
 // OnChange sets a function called, without blocking, after a policy is
@@ -392,7 +390,7 @@ func (c *Claims) Allows(path string, right Right, now time.Time) bool {
 	if c == nil || (!c.Expires.IsZero() && !now.Before(c.Expires)) {
 		return false
 	}
-	path = normScope(path)
+	path = stripSubqueue(normScope(path))
 	for _, g := range c.Grants {
 		if covers(g.Scope, path) && g.Rights.Has(right) {
 			return true
@@ -434,10 +432,30 @@ func (a *Authority) Authenticate(ctx context.Context, tokenType, audience string
 	return a.authenticateSAS(s)
 }
 
+// stripSubqueue removes trailing $management and dead-letter sub-queue
+// segments from a lower-case, trimmed entity path.
+func stripSubqueue(p string) string {
+	for {
+		switch {
+		case p == "$management":
+			return ""
+		case strings.HasSuffix(p, "/$management"):
+			p = strings.TrimSuffix(p, "/$management")
+		case strings.HasSuffix(p, "/$transfer/$deadletterqueue"):
+			p = strings.TrimSuffix(p, "/$transfer/$deadletterqueue")
+		case strings.HasSuffix(p, "/$deadletterqueue"):
+			p = strings.TrimSuffix(p, "/$deadletterqueue")
+		default:
+			return p
+		}
+	}
+}
+
 // EntityFromResource extracts the entity path from a token resource such as
-// "sb://host/queue" or "amqp://host/topic/$management".
+// "sb://host/queue", "amqp://host/topic/$management", or
+// "sb://host/queue/$DeadLetterQueue".
 func EntityFromResource(resource string) string {
-	path := resource
+	path := strings.TrimSpace(resource)
 	if i := strings.Index(path, "://"); i >= 0 {
 		path = path[i+3:]
 		if j := strings.IndexByte(path, '/'); j >= 0 {
@@ -445,18 +463,29 @@ func EntityFromResource(resource string) string {
 		} else {
 			path = ""
 		}
+	} else {
+		// Some SDKs (notably JS supplementary auth) pass a bare "host:port"
+		// without a scheme. Entity names cannot contain ':', so a valid
+		// host:port first segment names the namespace host.
+		first, rest, hasSlash := strings.Cut(path, "/")
+		if _, _, err := net.SplitHostPort(first); err == nil {
+			if hasSlash {
+				path = rest
+			} else {
+				path = ""
+			}
+		}
 	}
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
 	}
-	path = strings.TrimSuffix(strings.Trim(path, "/"), "/$management")
-	path = strings.TrimSuffix(path, "$management")
-	return normScope(strings.Trim(path, "/"))
+	return stripSubqueue(normScope(path))
 }
 
 // ancestors lists path and the scopes above it, deepest first, ending with
 // the namespace "".
 func ancestors(path string) []string {
+	path = stripSubqueue(normScope(path))
 	out := []string{path}
 	if i := strings.Index(path, "/subscriptions/"); i >= 0 {
 		path = path[:i]
@@ -468,17 +497,64 @@ func ancestors(path string) []string {
 	return out
 }
 
+// parseSASParams parses the key=value pairs of a SharedAccessSignature token
+// while preserving the raw wire-encoded sr value for HMAC verification.
+func parseSASParams(token string) (rawSR, sr, sig, se, skn string, err error) {
+	const prefix = "SharedAccessSignature"
+	if len(token) >= len(prefix) && strings.EqualFold(token[:len(prefix)], prefix) {
+		token = token[len(prefix):]
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", "", "", "", "", fmt.Errorf("%w: malformed", ErrInvalidToken)
+	}
+	for _, part := range strings.Split(token, "&") {
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			return "", "", "", "", "", fmt.Errorf("%w: malformed", ErrInvalidToken)
+		}
+		key, err := url.QueryUnescape(k)
+		if err != nil {
+			return "", "", "", "", "", fmt.Errorf("%w: malformed", ErrInvalidToken)
+		}
+		val, err := url.QueryUnescape(v)
+		if err != nil {
+			return "", "", "", "", "", fmt.Errorf("%w: malformed", ErrInvalidToken)
+		}
+		switch key {
+		case "sr":
+			if rawSR == "" {
+				rawSR, sr = v, val
+			}
+		case "sig":
+			if sig == "" {
+				sig = val
+			}
+		case "se":
+			if se == "" {
+				se = val
+			}
+		case "skn":
+			if skn == "" {
+				skn = val
+			}
+		}
+	}
+	if sr == "" || sig == "" || se == "" || skn == "" {
+		return "", "", "", "", "", fmt.Errorf("%w: sr, sig, se and skn are required", ErrInvalidToken)
+	}
+	return rawSR, sr, sig, se, skn, nil
+}
+
 // authenticateSAS checks a "SharedAccessSignature sr=...&sig=...&se=...&skn=..."
 // token against the policy it names.
 func (a *Authority) authenticateSAS(token string) (*Claims, error) {
-	token = strings.TrimSpace(strings.TrimPrefix(token, "SharedAccessSignature"))
-	q, err := url.ParseQuery(token)
+	rawSR, sr, sig, se, skn, err := parseSASParams(token)
 	if err != nil {
-		return nil, fmt.Errorf("%w: malformed", ErrInvalidToken)
-	}
-	sr, sig, se, skn := q.Get("sr"), q.Get("sig"), q.Get("se"), q.Get("skn")
-	if sr == "" || sig == "" || se == "" || skn == "" {
-		return nil, fmt.Errorf("%w: sr, sig, se and skn are required", ErrInvalidToken)
+		return nil, err
 	}
 	exp, err := strconv.ParseInt(se, 10, 64)
 	if err != nil {
@@ -488,16 +564,22 @@ func (a *Authority) authenticateSAS(token string) (*Claims, error) {
 	scope := EntityFromResource(sr)
 
 	a.mu.RLock()
-	var found *Policy
+	var candidates []Policy
 	for _, s := range ancestors(scope) {
 		if p, ok := a.policies[policyKey{s, skn}]; ok {
-			c := *p
-			found = &c
-			break
+			candidates = append(candidates, *p)
 		}
 	}
 	a.mu.RUnlock()
-	if found == nil || !signatureMatches(found, sr, se, sig) {
+
+	var found *Policy
+	for i := range candidates {
+		if signatureMatches(&candidates[i], rawSR, sr, se, sig) {
+			found = &candidates[i]
+			break
+		}
+	}
+	if found == nil {
 		return nil, fmt.Errorf("%w: invalid signature", ErrInvalidToken)
 	}
 	if !a.now().Before(expires) {
@@ -512,11 +594,27 @@ func (a *Authority) authenticateSAS(token string) (*Claims, error) {
 }
 
 // signatureMatches checks sig against the HMAC of the resource and expiry
-// with either key of the policy. The resource is signed in the escaped
-// form (in either case) or as given, depending on the SDK.
-func signatureMatches(p *Policy, sr, se, sig string) bool {
+// with either key of the policy. It tries the exact raw wire-encoded sr
+// value first (which preserves client percent-encoding like %20 vs + and
+// hex case), then falls back to QueryEscape and unescaped forms.
+func signatureMatches(p *Policy, rawSR, sr, se, sig string) bool {
 	escaped := url.QueryEscape(sr)
-	for _, resource := range []string{escaped, strings.ToLower(escaped), sr} {
+	lowerEscaped := strings.ToLower(escaped)
+	candidates := [4]string{rawSR, escaped, lowerEscaped, sr}
+	for i, resource := range candidates {
+		if resource == "" {
+			continue
+		}
+		dup := false
+		for j := 0; j < i; j++ {
+			if candidates[j] == resource {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
 		for _, key := range []string{p.PrimaryKey, p.SecondaryKey} {
 			mac := hmac.New(sha256.New, []byte(key))
 			mac.Write([]byte(resource + "\n" + se))
@@ -663,14 +761,20 @@ var ErrUnauthorized = errors.New("unauthorized")
 // token must give right on scope, or on the namespace for scope "". It
 // returns nil when authentication is off.
 func (a *Authority) AuthorizeRequest(r *http.Request, scope string, right Right) error {
+	return a.AuthorizeToken(r.Context(), r.Header.Get("Authorization"), r.URL.String(), scope, right)
+}
+
+// AuthorizeToken validates token and checks that its claims grant right on
+// scope, or on the namespace for scope "". It returns nil when authentication
+// is off.
+func (a *Authority) AuthorizeToken(ctx context.Context, token, audience, scope string, right Right) error {
 	if !a.Enabled() {
 		return nil
 	}
-	token := r.Header.Get("Authorization")
 	if token == "" {
 		return fmt.Errorf("%w: missing Authorization header; use a SharedAccessSignature or Bearer token", ErrUnauthorized)
 	}
-	claims, err := a.Authenticate(r.Context(), "", r.URL.String(), token)
+	claims, err := a.Authenticate(ctx, "", audience, token)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnauthorized, err)
 	}

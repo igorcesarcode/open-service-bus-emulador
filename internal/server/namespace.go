@@ -117,6 +117,7 @@ func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath s
 		MaxBatchSize: s.opts.MaxMessageSize, Logger: s.logger(),
 	}
 	n.admin = admin.NewHandler(n.broker, s.logger())
+	n.admin.Namespace = n.name
 	n.admin.Auth = n.auth
 	if !s.opts.DisablePortal {
 		po := portal.Options{
@@ -128,7 +129,7 @@ func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath s
 		}
 		n.portal = portal.NewHandler(po)
 	}
-	n.mux = n.httpMux()
+	n.mux = s.withWebSocketTrailingSlash(n.httpMux())
 	if err := n.declare(broker.WithActor(ctx, "config")); err != nil {
 		return fail(err)
 	}
@@ -348,6 +349,11 @@ func (s *Server) Namespaces() []*Namespace {
 type router struct{ s *Server }
 
 func (r *router) target(ctx context.Context) *Namespace {
+	if data := amqp.ConnData(ctx); data != nil {
+		if v, ok := data.Load(connNamespaceKey{}); ok {
+			return v.(*Namespace)
+		}
+	}
 	return r.s.namespaceFor(amqp.ConnHostname(ctx))
 }
 
@@ -374,11 +380,6 @@ func (r *router) connected(ctx context.Context) {
 
 func (r *router) disconnected(ctx context.Context) {
 	ns := r.target(ctx)
-	if data := amqp.ConnData(ctx); data != nil {
-		if v, ok := data.Load(connNamespaceKey{}); ok {
-			ns = v.(*Namespace)
-		}
-	}
 	ns.broker.ConnectionClosed()
 	telemetry.AddUpDown(ctx, telemetry.Connections, -1, attribute.String("osb.namespace", ns.name))
 }

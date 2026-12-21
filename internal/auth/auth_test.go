@@ -2,9 +2,16 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"io"
+	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -209,16 +216,203 @@ func TestPoliciesSurviveReload(t *testing.T) {
 
 func TestEntityFromResource(t *testing.T) {
 	for in, want := range map[string]string{
-		"sb://host/Orders":                   "orders",
-		"amqp://host:5672/t/Subscriptions/S": "t/subscriptions/s",
-		"sb://host/q/$management":            "q",
-		"sb://host":                          "",
-		"http://127.0.0.1:5672/":             "",
-		"orders":                             "orders",
+		"sb://host/Orders":                                      "orders",
+		"amqp://host:5672/t/Subscriptions/S":                    "t/subscriptions/s",
+		"sb://host/q/$management":                               "q",
+		"sb://host/q/$Management":                               "q",
+		"sb://host/$management":                                 "",
+		"sb://host/q/$DeadLetterQueue":                          "q",
+		"sb://host/q/$Transfer/$DeadLetterQueue":                "q",
+		"sb://host/q/$DeadLetterQueue/$management":              "q",
+		"sb://host/q/$Transfer/$DeadLetterQueue/$management":    "q",
+		"sb://host/t/Subscriptions/S/$DeadLetterQueue":          "t/subscriptions/s",
+		"sb://host/t/Subscriptions/S/$Transfer/$DeadLetterQueue": "t/subscriptions/s",
+		"sb://host":                                             "",
+		"http://127.0.0.1:5672/":                                "",
+		"127.0.0.1:45383":                                       "",
+		"127.0.0.1:45383/fwdqueue":                              "fwdqueue",
+		"[::1]:5672":                                            "",
+		"orders":                                                "orders",
+		"orders.v1":                                             "orders.v1",
+		"orders/$DeadLetterQueue":                               "orders",
 	} {
 		if got := EntityFromResource(in); got != want {
 			t.Errorf("EntityFromResource(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestSASDeadLetterAndRawEncodingAndAncestorFallback(t *testing.T) {
+	ctx := context.Background()
+	a, c := newAuthority(t, ModeSAS, true)
+	exp := c.t.Add(time.Hour)
+
+	if err := a.SavePolicy(ctx, Policy{Scope: "orders", Name: "listener", Rights: Listen, PrimaryKey: "listen-k"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SavePolicy(ctx, Policy{Scope: "events", Name: "sub-listener", Rights: Listen, PrimaryKey: "topic-k"}); err != nil {
+		t.Fatal(err)
+	}
+	// Same policy name on both namespace and entity with different keys.
+	if err := a.SavePolicy(ctx, Policy{Scope: "", Name: "shared", Rights: Manage, PrimaryKey: "ns-key"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SavePolicy(ctx, Policy{Scope: "orders", Name: "shared", Rights: Send, PrimaryKey: "entity-key"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// DLQ and Transfer-DLQ tokens resolve to the entity policy and grant Listen on the entity.
+	for _, res := range []string{
+		"sb://host/orders/$DeadLetterQueue",
+		"sb://host/orders/$Transfer/$DeadLetterQueue",
+		"sb://host/orders/$DeadLetterQueue/$management",
+	} {
+		cl, err := a.Authenticate(ctx, "servicebus.windows.net:sastoken", res, SASToken(res, "listener", "listen-k", exp))
+		if err != nil {
+			t.Fatalf("Authenticate(%q) error: %v", res, err)
+		}
+		if !cl.Allows("orders", Listen, c.t) || !cl.Allows("orders/$deadletterqueue", Listen, c.t) || cl.Allows("orders", Send, c.t) {
+			t.Errorf("Authenticate(%q) claims = %+v", res, cl.Grants)
+		}
+	}
+	// Subscription DLQ inherits topic policy.
+	subDLQ := "sb://host/events/Subscriptions/audit/$DeadLetterQueue"
+	if cl, err := a.Authenticate(ctx, "servicebus.windows.net:sastoken", subDLQ, SASToken(subDLQ, "sub-listener", "topic-k", exp)); err != nil || !cl.Allows("events/subscriptions/audit", Listen, c.t) {
+		t.Errorf("sub DLQ auth = %+v, %v", cl, err)
+	}
+
+	// Ancestor fallback: entity policy key works with entity rights (Send), and
+	// namespace policy key with the SAME name ALSO works with Manage rights.
+	clEntity, err := a.Authenticate(ctx, "", "sb://host/orders", SASToken("sb://host/orders", "shared", "entity-key", exp))
+	if err != nil || !clEntity.Allows("orders", Send, c.t) || clEntity.Allows("orders", Listen, c.t) {
+		t.Errorf("entity-scoped 'shared' token = %+v, %v", clEntity, err)
+	}
+	clNS, err := a.Authenticate(ctx, "", "sb://host/orders", SASToken("sb://host/orders", "shared", "ns-key", exp))
+	if err != nil || !clNS.Allows("orders", Manage, c.t) {
+		t.Errorf("namespace-scoped 'shared' fallback token = %+v, %v", clNS, err)
+	}
+
+	// Raw sr percent-encoding (e.g. %20 instead of +, lowercase hex escapes with mixed-case host/path).
+	se := strconv.FormatInt(exp.Unix(), 10)
+	for _, rawSR := range []string{
+		"sb%3a%2f%2fHost%2fOrders",
+		"https%3a%2f%2fHost%2fOrders%2f~v1",
+		"127.0.0.1%3a45383",
+	} {
+		mac := hmac.New(sha256.New, []byte(RootKey))
+		mac.Write([]byte(rawSR + "\n" + se))
+		sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		tok := "SharedAccessSignature sig=" + url.QueryEscape(sig) + "&se=" + se + "&skn=" + RootPolicyName + "&sr=" + rawSR
+		if _, err := a.Authenticate(ctx, "", "", tok); err != nil {
+			t.Errorf("raw sr %q rejected: %v", rawSR, err)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewJWKSRefetchesUnknownKidRateLimited(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dev1, err := NewDevIssuer("http://issuer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev1.kid = "kid-1"
+	dev2, err := NewDevIssuer("http://issuer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev2.kid = "kid-2"
+
+	c := &clock{time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	dev1.now = c.Now
+	dev2.now = c.Now
+
+	var currentJWKS atomic.Value
+	currentJWKS.Store(dev1.JWKS())
+	var fetches atomic.Int32
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			fetches.Add(1)
+			body := currentJWKS.Load().([]byte)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(string(body))),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	entra := newJWKS("http://issuer", "http://jwks.local/keys", client, 10*time.Minute, 30*time.Second, c.Now)
+	a, err := New(ctx, st, Options{Mode: ModeFull, Entra: entra, Now: c.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddAssignment(ctx, "oid-1", RoleOwner, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initial fetch with kid-1.
+	tok1, _, err := dev1.Token("oid-1", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, "jwt", "", tok1); err != nil {
+		t.Fatalf("initial kid-1 auth failed: %v", err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("fetches = %d, want 1", got)
+	}
+	// Cached hit.
+	if _, err := a.Authenticate(ctx, "jwt", "", tok1); err != nil {
+		t.Fatalf("cached kid-1 auth failed: %v", err)
+	}
+	if got := fetches.Load(); got != 1 {
+		t.Fatalf("fetches after cache hit = %d, want 1", got)
+	}
+
+	// Rotate signing key to kid-2 immediately (within cache TTL): unknown kid triggers refetch.
+	currentJWKS.Store(dev2.JWKS())
+	tok2, _, err := dev2.Token("oid-1", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Authenticate(ctx, "jwt", "", tok2); err != nil {
+		t.Fatalf("rotated kid-2 auth failed: %v", err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("fetches after rotation = %d, want 2", got)
+	}
+
+	// Repeated unknown kid within minRefresh is rate-limited (no extra HTTP calls).
+	if _, err := a.Authenticate(ctx, "jwt", "", tok1); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("unknown kid-1 after rotation = %v, want ErrInvalidToken", err)
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("fetches during rate-limit window = %d, want 2", got)
+	}
+
+	// Advance clock past minRefresh: unknown kid triggers one refetch, then rate-limits again.
+	c.t = c.t.Add(31 * time.Second)
+	if _, err := a.Authenticate(ctx, "jwt", "", tok1); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("unknown kid-1 after cooldown = %v, want ErrInvalidToken", err)
+	}
+	if got := fetches.Load(); got != 3 {
+		t.Fatalf("fetches after cooldown = %d, want 3", got)
+	}
+	if _, err := a.Authenticate(ctx, "jwt", "", tok1); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("second unknown kid-1 = %v, want ErrInvalidToken", err)
+	}
+	if got := fetches.Load(); got != 3 {
+		t.Fatalf("fetches immediately after second refresh = %d, want 3", got)
 	}
 }
 

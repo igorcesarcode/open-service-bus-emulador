@@ -6,6 +6,8 @@ import (
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/auth"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/duration"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/filter"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/server"
 )
 
@@ -149,7 +151,8 @@ type outRuleProperties struct {
 }
 
 type outSQL struct {
-	SQLExpression string `json:"SqlExpression"`
+	SQLExpression string         `json:"SqlExpression"`
+	Parameters    map[string]any `json:"Parameters,omitempty"`
 }
 
 func exportNamespace(c *Config) outNamespace {
@@ -213,7 +216,7 @@ func exportRule(r broker.Rule) outRule {
 	p := outRuleProperties{FilterType: string(r.Filter.Kind)}
 	switch r.Filter.Kind {
 	case broker.FilterSQL:
-		p.SQLFilter = &outSQL{r.Filter.SQL}
+		p.SQLFilter = &outSQL{SQLExpression: r.Filter.SQL, Parameters: exportValues(r.Filter.Parameters)}
 	case broker.FilterCorrelation:
 		c := map[string]any{}
 		f := r.Filter.Correlation
@@ -226,14 +229,32 @@ func exportRule(r broker.Rule) outRule {
 			}
 		}
 		if len(f.Properties) > 0 {
-			c["Properties"] = map[string]any(f.Properties)
+			c["Properties"] = exportValues(f.Properties)
 		}
 		p.CorrelationFilter = c
 	}
 	if r.Action != "" {
-		p.Action = &outSQL{r.Action}
+		p.Action = &outSQL{SQLExpression: r.Action, Parameters: exportValues(r.ActionParameters)}
 	}
 	return outRule{Name: r.Name, Properties: p}
+}
+
+func exportValues(v filter.Values) map[string]any {
+	if len(v) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(v))
+	for k, val := range v {
+		switch x := val.(type) {
+		case time.Duration:
+			out[k] = duration.Format(x)
+		case filter.GUID:
+			out[k] = x.String()
+		default:
+			out[k] = val
+		}
+	}
+	return out
 }
 
 // exportProperties keeps the properties that differ from the defaults of

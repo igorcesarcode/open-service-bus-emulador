@@ -38,23 +38,54 @@ func sniff(c net.Conn) (net.Conn, protocol, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	pc := &peekedConn{Conn: c, r: br}
+	var wrapped net.Conn
+	if tc, ok := c.(tlsConnectionStater); ok {
+		wrapped = &peekedTLSConn{peekedConn: peekedConn{Conn: c, r: br}, tls: tc}
+	} else {
+		wrapped = &peekedConn{Conn: c, r: br}
+	}
 	switch b[0] {
 	case 'A':
-		return pc, protoAMQP, nil
+		return wrapped, protoAMQP, nil
 	case 0x16:
-		return pc, protoTLS, nil
+		return wrapped, protoTLS, nil
 	}
-	return pc, protoHTTP, nil
+	return wrapped, protoHTTP, nil
 }
 
-// peekedConn is a connection whose first bytes were buffered by sniff.
+type tlsConnectionStater interface {
+	ConnectionState() tls.ConnectionState
+}
+
+// peekedConn is a connection whose first bytes were buffered by sniff. Once
+// the buffered bytes are drained, r is cleared so subsequent reads go straight
+// to the underlying net.Conn without extra buffering.
 type peekedConn struct {
 	net.Conn
 	r *bufio.Reader
 }
 
-func (c *peekedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *peekedConn) Read(p []byte) (int, error) {
+	if c.r == nil {
+		return c.Conn.Read(p)
+	}
+	n, err := c.r.Read(p)
+	if c.r.Buffered() == 0 {
+		c.r = nil
+	}
+	return n, err
+}
+
+// peekedTLSConn wraps a TLS connection whose first bytes were buffered by
+// sniff while still exposing ConnectionState so net/http populates r.TLS.
+type peekedTLSConn struct {
+	peekedConn
+	tls tlsConnectionStater
+}
+
+func (c *peekedTLSConn) ConnectionState() tls.ConnectionState {
+	return c.tls.ConnectionState()
+}
 
 // connListener is a net.Listener fed with connections by the multiplexer,
 // for http.Server.

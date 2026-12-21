@@ -70,6 +70,7 @@ func georepErr(format string, args ...any) error {
 
 // pendingChange is a committed change the secondary has not applied.
 type pendingChange struct {
+	seq   uint64
 	stmts []store.Stmt
 	at    time.Time
 }
@@ -86,6 +87,7 @@ type geoReplication struct {
 	replica *store.Store
 	path    string
 	state   string
+	nextSeq uint64
 	pending []pendingChange
 	// flush makes the worker apply changes without waiting for their
 	// delay, for a planned promotion.
@@ -178,7 +180,8 @@ func (g *geoReplication) replicate(ctx context.Context, stmts []store.Stmt) erro
 	g.mu.Lock()
 	sync := g.cfg.Synchronous
 	if !sync {
-		g.pending = append(g.pending, pendingChange{stmts: stmts, at: time.Now()})
+		g.nextSeq++
+		g.pending = append(g.pending, pendingChange{seq: g.nextSeq, stmts: stmts, at: time.Now()})
 		g.mu.Unlock()
 		select {
 		case g.wake <- struct{}{}:
@@ -223,30 +226,49 @@ func (g *geoReplication) lagLocked() time.Duration {
 // run applies the pending changes in order, each after the delay.
 func (g *geoReplication) run() {
 	defer g.wg.Done()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		g.mu.Lock()
-		var next *pendingChange
-		var wait time.Duration
+		var (
+			hasNext bool
+			wait    time.Duration
+		)
 		if len(g.pending) > 0 {
-			next = &g.pending[0]
+			hasNext = true
 			if !g.flush {
-				wait = time.Until(next.at.Add(g.cfg.Delay))
+				wait = time.Until(g.pending[0].at.Add(g.cfg.Delay))
 			}
 		}
 		g.mu.Unlock()
-		if next != nil && wait <= 0 {
+		if hasNext && wait <= 0 {
 			g.apply()
 			continue
 		}
-		var timer <-chan time.Time
-		if next != nil {
-			timer = time.After(wait)
+		var timerC <-chan time.Time
+		if hasNext {
+			if timer == nil {
+				timer = time.NewTimer(wait)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(wait)
+			}
+			timerC = timer.C
 		}
 		select {
 		case <-g.done:
 			return
 		case <-g.wake:
-		case <-timer:
+		case <-timerC:
 		}
 	}
 }
@@ -261,14 +283,23 @@ func (g *geoReplication) apply() {
 	ch := g.pending[0]
 	replica := g.replica
 	g.mu.Unlock()
-	err := replica.ApplyBatch(context.Background(), ch.stmts)
-	if err != nil {
-		g.n.server.logger().Error("replicating to the secondary region", "namespace", g.n.name, "err", err)
+	if len(ch.stmts) > 0 {
+		if err := replica.ApplyBatch(context.Background(), ch.stmts); err != nil {
+			g.n.server.logger().Error("replicating to the secondary region", "namespace", g.n.name, "err", err)
+		}
 	}
 	g.mu.Lock()
 	// A promotion may have cleared the queue meanwhile.
-	if len(g.pending) > 0 && &g.pending[0].stmts[0] == &ch.stmts[0] {
+	if len(g.pending) > 0 && g.pending[0].seq == ch.seq {
+		g.pending[0] = pendingChange{}
 		g.pending = g.pending[1:]
+		if len(g.pending) == 0 {
+			if cap(g.pending) > 64 {
+				g.pending = nil
+			} else {
+				g.pending = g.pending[:0]
+			}
+		}
 	}
 	g.mu.Unlock()
 }
@@ -350,6 +381,8 @@ func (n *Namespace) PromoteGeoReplication(ctx context.Context, forced bool) erro
 		g.mu.Unlock()
 	} else {
 		deadline := time.Now().Add(30 * time.Second)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
 		for {
 			g.mu.Lock()
 			left := len(g.pending)
@@ -363,7 +396,7 @@ func (n *Namespace) PromoteGeoReplication(ctx context.Context, forced bool) erro
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(5 * time.Millisecond):
+			case <-ticker.C:
 			}
 		}
 		g.mu.Lock()

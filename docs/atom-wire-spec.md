@@ -82,7 +82,7 @@ Server rules:
 | `ServiceBusSupplementaryAuthorization` | Sent when `ForwardTo != nil`, on queue and subscription create/update. Token audience `sr` = the **ForwardTo value as given** (e.g. `sr=fwdqueue`). **[captured]** | Sent when `ForwardTo` is set. Token `sr` = namespace host:port (e.g. `sr=127.0.0.1%3A45383`). **[captured]** |
 | `ServiceBusDlqSupplementaryAuthorization` | Sent when `ForwardDeadLetteredMessagesTo != nil` | Sent when `ForwardDeadLetteredMessagesTo` is set (same token) |
 
-Both are SAS strings `SharedAccessSignature …`. The server should **ignore** them.
+Both are SAS strings `SharedAccessSignature …`. With authentication disabled they are ignored; with authentication enabled (`-auth sas` or `-auth full`), the server verifies `Send` permission on the forward target using the supplementary header when present (or the primary `Authorization` header otherwise).
 
 ### 0.5 Other request headers
 
@@ -336,8 +336,11 @@ Captured Go update with only `LockDuration` set:
 - JS sends the full object.
 
 Merge (absent element = keep the current value) and replace (absent = default) are therefore
-observably different only for Go callers who pass a sparse struct. The SDK code doesn't settle
-which one Azure does. Pick one and document it; **merge** is the friendlier choice for an emulator.
+observably different only for Go callers who pass a sparse struct. Azure Service Bus uses
+**replace** semantics: omitted mutable elements reset to their defaults, while immutable
+properties (`RequiresSession`, `RequiresDuplicateDetection`, `EnablePartitioning`) retain
+their existing values when omitted and return `400` (`Sub code=40000`) if changed. The
+emulator implements this replace behavior.
 
 #### ForwardTo / ForwardDeadLetteredMessagesTo
 

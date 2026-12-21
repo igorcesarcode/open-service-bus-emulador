@@ -18,6 +18,25 @@ const (
 	webSocketProtocolFinal = "amqp"
 )
 
+// isWebSocketPath reports whether path is the AMQP-over-WebSocket endpoint,
+// with or without a trailing slash.
+func isWebSocketPath(path string) bool {
+	return path == webSocketPath || path == webSocketPath+"/"
+}
+
+// withWebSocketTrailingSlash ensures requests to /$servicebus/websocket/
+// (with a trailing slash) are upgraded to AMQP over WebSocket rather than
+// falling through to the ATOM admin handler.
+func (s *Server) withWebSocketTrailingSlash(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isWebSocketPath(r.URL.Path) {
+			s.serveWebSocket(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // serveWebSocket serves an AMQP connection carried by WebSocket binary
 // messages.
 func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {

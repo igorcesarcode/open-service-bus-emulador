@@ -171,16 +171,29 @@ func (a *geoAlias) notify() {
 // stopPairing, which clears them, and then run would wait on nil forever.
 func (a *geoAlias) run(signal <-chan struct{}, done <-chan struct{}) {
 	defer a.wg.Done()
+	timer := time.NewTimer(30 * time.Millisecond)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	defer timer.Stop()
 	for {
 		select {
 		case <-done:
 			return
 		case <-signal:
 		}
+		timer.Reset(30 * time.Millisecond)
 		for settled := false; !settled; {
 			select {
 			case <-signal:
-			case <-time.After(30 * time.Millisecond):
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(30 * time.Millisecond)
+			case <-timer.C:
 				settled = true
 			case <-done:
 				return
