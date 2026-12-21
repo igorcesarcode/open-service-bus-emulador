@@ -188,14 +188,10 @@ func (h *Handler) explorerData(r *http.Request, st *explorerState, op string, ex
 				ex.Error = strings.TrimPrefix(err.Error(), "broker: ")
 			}
 			if mode == broker.ReceiveAndDelete {
-				for _, d := range ds {
-					h.opts.Broker.Complete(ctx, addr, d.LockToken)
+				if err == nil {
+					ex.Message = fmt.Sprintf("Received and deleted %d messages.", len(ds))
 				}
-				ex.Message = fmt.Sprintf("Received and deleted %d messages.", len(ds))
 				fresh = ds
-				for _, d := range fresh {
-					d.LockToken, d.LockedUntil = broker.LockToken{}, time.Time{}
-				}
 			} else {
 				fresh = ds
 				if err == nil {

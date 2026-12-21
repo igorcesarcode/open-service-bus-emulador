@@ -199,18 +199,6 @@ func (r *receiver) deliver(ctx context.Context, d *broker.Delivery) (err error) 
 			}()
 		}
 	}
-	if !locked {
-		// Receive-and-delete is at most once: the message is removed before
-		// its transfer, so a client never sees it again, even through a
-		// peek right after receiving it.
-		cctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
-		defer cancel()
-		if err := r.h.Broker.Complete(cctx, r.addr, d.LockToken); err != nil {
-			r.h.logger().Error("removing received message", "entity", r.addr.String(), "seq", d.SequenceNumber, "err", err)
-			r.release(d)
-			return nil
-		}
-	}
 	return r.link.Send(ctx, payload, opts)
 }
 

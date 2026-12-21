@@ -26,13 +26,6 @@ func (b *Broker) emit(tx *store.Tx, name string, attrs ...any) {
 	}
 }
 
-// emitNow logs an event of something already committed.
-func (b *Broker) emitNow(name string, attrs ...any) {
-	if b.events != nil {
-		b.events.Info(name, attrs...)
-	}
-}
-
 // storedAttrs identifies a stored message.
 func storedAttrs(e *Entity, m *store.Message) []any {
 	a := []any{slog.String("entity", e.DisplayPath()), slog.Int64("seq", publicSeqOf(m.Partition, m.Seq))}

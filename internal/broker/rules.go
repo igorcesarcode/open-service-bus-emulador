@@ -61,6 +61,7 @@ type compiledRule struct {
 	Rule
 	id     int64
 	sql    *filter.SQLFilter
+	corr   *filter.CompiledCorrelationFilter
 	action *filter.SQLAction
 }
 
@@ -95,6 +96,7 @@ func compileRule(r Rule) (*compiledRule, error) {
 		if r.Filter.Correlation == nil {
 			c.Filter.Correlation = &filter.CorrelationFilter{}
 		}
+		c.corr = c.Filter.Correlation.Compile()
 	default:
 		return nil, fmt.Errorf("%w: rule %s: unknown filter type %q", ErrInvalidOperation, r.Name, r.Filter.Kind)
 	}
@@ -109,7 +111,13 @@ func compileRule(r Rule) (*compiledRule, error) {
 
 // matchesAll reports whether the rule copies every message unchanged.
 func (c *compiledRule) matchesAll() bool {
-	return c.Filter.Kind == FilterTrue && c.action == nil
+	if c.action != nil {
+		return false
+	}
+	if c.Filter.Kind == FilterTrue {
+		return true
+	}
+	return c.Filter.Kind == FilterCorrelation && c.corr.MatchAll()
 }
 
 func (c *compiledRule) match(m filter.Message) (bool, error) {
@@ -119,7 +127,7 @@ func (c *compiledRule) match(m filter.Message) (bool, error) {
 	case FilterFalse:
 		return false, nil
 	case FilterCorrelation:
-		return c.Filter.Correlation.Match(m), nil
+		return c.corr.Match(m), nil
 	}
 	return c.sql.Match(m)
 }
@@ -148,9 +156,11 @@ func ruleFromRow(r *store.Rule) (*compiledRule, error) {
 }
 
 func (b *Broker) subscription(path string) (*Entity, error) {
-	b.mu.RLock()
-	e := b.entities[NormalizePath(path)]
-	b.mu.RUnlock()
+	rt := b.routes.Load()
+	var e *Entity
+	if rt != nil {
+		e = rt.byPath[NormalizePath(path)]
+	}
 	if e == nil || e.Kind != KindSubscription {
 		return nil, fmt.Errorf("%w: subscription %s", ErrEntityNotFound, path)
 	}
@@ -175,8 +185,11 @@ func (b *Broker) Rules(path string) ([]Rule, error) {
 // AddRule adds a rule to the subscription at path. It returns
 // ErrEntityExists if a rule of that name exists.
 func (b *Broker) AddRule(ctx context.Context, path string, r Rule) (err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.add_rule", telemetry.Entity(path))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.add_rule", telemetry.Entity(path))
+		defer done(&err)
+	}
 	if err := b.checkWritable(ctx); err != nil {
 		return err
 	}
@@ -207,7 +220,9 @@ func (b *Broker) addRule(ctx context.Context, path string, r Rule) error {
 			return fmt.Errorf("%w: rule %s on %s", ErrEntityExists, c.Name, e.DisplayPath())
 		}
 	}
-	c.CreatedAt = b.now().UTC().Truncate(time.Millisecond)
+	now := b.now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
+	c.CreatedAt = now
 	row, err := c.row(e.id)
 	if err != nil {
 		return err
@@ -216,11 +231,12 @@ func (b *Broker) addRule(ctx context.Context, path string, r Rule) error {
 		if err := tx.InsertRule(row); err != nil {
 			return err
 		}
-		return touchTx(tx, e, b.nowMillis())
+		return touchTx(tx, e, nowMs)
 	}); err != nil {
 		return err
 	}
 	c.id = row.ID
+	b.touch(e, nowMs)
 	b.mu.Lock()
 	b.rules[e.id] = append(append([]*compiledRule(nil), existing...), c)
 	b.publishLocked()
@@ -231,8 +247,11 @@ func (b *Broker) addRule(ctx context.Context, path string, r Rule) error {
 // UpdateRule replaces the filter and action of an existing rule of the
 // subscription at path, keeping its position and creation time.
 func (b *Broker) UpdateRule(ctx context.Context, path string, r Rule) (err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.update_rule", telemetry.Entity(path))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.update_rule", telemetry.Entity(path))
+		defer done(&err)
+	}
 	if err := b.checkWritable(ctx); err != nil {
 		return err
 	}
@@ -267,14 +286,16 @@ func (b *Broker) updateRule(ctx context.Context, path string, r Rule) error {
 		if err != nil {
 			return err
 		}
+		nowMs := b.nowMillis()
 		if err := b.store.Write(ctx, func(tx *store.Tx) error {
 			if err := tx.UpdateRule(row); err != nil {
 				return err
 			}
-			return touchTx(tx, e, b.nowMillis())
+			return touchTx(tx, e, nowMs)
 		}); err != nil {
 			return err
 		}
+		b.touch(e, nowMs)
 		rules := append([]*compiledRule(nil), existing...)
 		rules[i] = c
 		b.mu.Lock()
@@ -288,8 +309,11 @@ func (b *Broker) updateRule(ctx context.Context, path string, r Rule) error {
 
 // DeleteRule removes a rule from the subscription at path.
 func (b *Broker) DeleteRule(ctx context.Context, path, name string) (err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.delete_rule")
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.delete_rule")
+		defer done(&err)
+	}
 	if err := b.checkWritable(ctx); err != nil {
 		return err
 	}
@@ -315,14 +339,16 @@ func (b *Broker) deleteRule(ctx context.Context, path, name string) error {
 		if !strings.EqualFold(x.Name, name) {
 			continue
 		}
+		nowMs := b.nowMillis()
 		if err := b.store.Write(ctx, func(tx *store.Tx) error {
 			if err := tx.DeleteRule(x.id); err != nil {
 				return err
 			}
-			return touchTx(tx, e, b.nowMillis())
+			return touchTx(tx, e, nowMs)
 		}); err != nil {
 			return err
 		}
+		b.touch(e, nowMs)
 		rest := append(append([]*compiledRule(nil), existing[:i]...), existing[i+1:]...)
 		b.mu.Lock()
 		b.rules[e.id] = rest
@@ -336,8 +362,11 @@ func (b *Broker) deleteRule(ctx context.Context, path, name string) error {
 
 // SetRules replaces every rule of the subscription at path.
 func (b *Broker) SetRules(ctx context.Context, path string, rules []Rule) (err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.set_rules", telemetry.Entity(path))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.set_rules", telemetry.Entity(path))
+		defer done(&err)
+	}
 	if err := b.checkWritable(ctx); err != nil {
 		return err
 	}
@@ -378,9 +407,10 @@ func (b *Broker) setRules(ctx context.Context, path string, rules []Rule) (bool,
 	b.mu.RLock()
 	existing := b.rules[e.id]
 	b.mu.RUnlock()
-	if sameRules(existing, compiled) {
+	if sameCompiledRules(existing, compiled) {
 		return false, nil
 	}
+	nowMs := now.UnixMilli()
 	err = b.store.Write(ctx, func(tx *store.Tx) error {
 		for _, x := range existing {
 			if err := tx.DeleteRule(x.id); err != nil {
@@ -398,11 +428,12 @@ func (b *Broker) setRules(ctx context.Context, path string, rules []Rule) (bool,
 			}
 			c.id = row.ID
 		}
-		return touchTx(tx, e, b.nowMillis())
+		return touchTx(tx, e, nowMs)
 	})
 	if err != nil {
 		return false, err
 	}
+	b.touch(e, nowMs)
 	b.mu.Lock()
 	b.rules[e.id] = compiled
 	b.publishLocked()
@@ -410,9 +441,23 @@ func (b *Broker) setRules(ctx context.Context, path string, rules []Rule) (bool,
 	return true, nil
 }
 
-// sameRules reports whether a and b hold the same rules in the same order,
+// SameRules reports whether a and b hold the same rules in the same order,
 // ignoring when they were created.
-func sameRules(a, b []*compiledRule) bool {
+func SameRules(a, b []Rule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		x.CreatedAt, y.CreatedAt = time.Time{}, time.Time{}
+		if !reflect.DeepEqual(x, y) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameCompiledRules(a, b []*compiledRule) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -426,45 +471,130 @@ func sameRules(a, b []*compiledRule) bool {
 	return true
 }
 
+// Message annotations read or stamped by the broker.
+const (
+	annPartitionKey     = encoding.Symbol("x-opt-partition-key")
+	annViaPartitionKey  = encoding.Symbol("x-opt-via-partition-key")
+	annScheduledTime    = encoding.Symbol("x-opt-scheduled-enqueue-time")
+	annDeadLetterSource = encoding.Symbol("x-opt-deadletter-source")
+	annEnqueuedSeq      = encoding.Symbol("x-opt-enqueue-sequence-number")
+)
+
 // envMessage exposes an encoded message to filters and actions.
 type envMessage struct {
-	env      *frames.Envelope
-	seq      int64
-	enqueued time.Time
-	size     int
+	env              *frames.Envelope
+	seq              int64
+	originSeq        int64
+	enqueued         time.Time
+	expiresAt        time.Time
+	scheduled        time.Time
+	partitionKey     string
+	viaPartitionKey  string
+	deadLetterSource string
+	state            int
+	size             int
+
+	// Lazy maps built only when len(env.ApplicationProperties) > 4.
+	indexed  bool
+	exactIdx map[string]int
+	lowerIdx map[string]int
+}
+
+func nonEmptyStr(s string) (any, bool) {
+	if s == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func (m *envMessage) findUserProperty(name string) int {
+	props := m.env.ApplicationProperties
+	if len(props) <= 4 {
+		return findProperty(props, name)
+	}
+	if !m.indexed {
+		m.exactIdx = make(map[string]int, len(props))
+		m.lowerIdx = make(map[string]int, len(props))
+		for i, e := range props {
+			k, ok := e.Key.(string)
+			if !ok {
+				continue
+			}
+			if _, exists := m.exactIdx[k]; !exists {
+				m.exactIdx[k] = i
+			}
+			lk := strings.ToLower(k)
+			if _, exists := m.lowerIdx[lk]; !exists {
+				m.lowerIdx[lk] = i
+			}
+		}
+		m.indexed = true
+	}
+	if i, ok := m.exactIdx[name]; ok {
+		return i
+	}
+	if i, ok := m.lowerIdx[strings.ToLower(name)]; ok {
+		return i
+	}
+	return -1
 }
 
 func (m *envMessage) Property(scope filter.Scope, name string) (any, bool) {
 	if scope == filter.User {
-		i := findProperty(m.env.ApplicationProperties, name)
+		i := m.findUserProperty(name)
 		if i < 0 {
 			return nil, false
 		}
 		return filterValue(m.env.ApplicationProperties[i].Value), true
 	}
 	p := m.env.Properties
-	if p == nil {
-		p = &frames.Properties{}
-	}
-	str := func(s string) (any, bool) { return s, s != "" }
 	switch name {
 	case "MessageId":
-		return str(MessageIDString(p.MessageID))
+		if p == nil {
+			return "", false
+		}
+		return nonEmptyStr(MessageIDString(p.MessageID))
 	case "CorrelationId":
-		return str(MessageIDString(p.CorrelationID))
+		if p == nil {
+			return "", false
+		}
+		return nonEmptyStr(MessageIDString(p.CorrelationID))
 	case "To":
-		return str(p.To)
+		if p == nil {
+			return "", false
+		}
+		return nonEmptyStr(p.To)
 	case "ReplyTo":
-		return str(p.ReplyTo)
+		if p == nil {
+			return "", false
+		}
+		return nonEmptyStr(p.ReplyTo)
 	case "Label":
-		return str(p.Subject)
+		if p == nil {
+			return "", false
+		}
+		return nonEmptyStr(p.Subject)
 	case "SessionId":
-		return str(p.GroupID)
+		if p == nil {
+			return "", false
+		}
+		return nonEmptyStr(p.GroupID)
 	case "ReplyToSessionId":
-		return str(p.ReplyToGroupID)
+		if p == nil {
+			return "", false
+		}
+		return nonEmptyStr(p.ReplyToGroupID)
 	case "ContentType":
-		return str(string(p.ContentType))
-	case "SequenceNumber", "EnqueuedSequenceNumber":
+		if p == nil {
+			return "", false
+		}
+		return nonEmptyStr(string(p.ContentType))
+	case "SequenceNumber":
+		return m.seq, true
+	case "EnqueuedSequenceNumber":
+		if m.originSeq != 0 {
+			return m.originSeq, true
+		}
 		return m.seq, true
 	case "EnqueuedTimeUtc":
 		return m.enqueued, true
@@ -472,17 +602,52 @@ func (m *envMessage) Property(scope filter.Scope, name string) (any, bool) {
 		return int64(m.size), true
 	case "DeliveryCount":
 		return int64(0), true
+	case "State":
+		return int64(m.state), true
+	case "PartitionKey":
+		if m.partitionKey != "" {
+			return m.partitionKey, true
+		}
+		if v, ok := m.env.MessageAnnotations.Get(annPartitionKey); ok {
+			if s, ok := v.(string); ok && s != "" {
+				return s, true
+			}
+		}
+	case "ViaPartitionKey":
+		if m.viaPartitionKey != "" {
+			return m.viaPartitionKey, true
+		}
+		if v, ok := m.env.MessageAnnotations.Get(annViaPartitionKey); ok {
+			if s, ok := v.(string); ok && s != "" {
+				return s, true
+			}
+		}
+	case "DeadLetterSource":
+		if m.deadLetterSource != "" {
+			return m.deadLetterSource, true
+		}
+		if v, ok := m.env.MessageAnnotations.Get(annDeadLetterSource); ok {
+			if s, ok := v.(string); ok && s != "" {
+				return s, true
+			}
+		}
 	case "ScheduledEnqueueTimeUtc":
-		if v, ok := m.env.MessageAnnotations.Get(encoding.Symbol("x-opt-scheduled-enqueue-time")); ok {
+		if v, ok := m.env.MessageAnnotations.Get(annScheduledTime); ok {
 			return v, true
+		}
+		if !m.scheduled.IsZero() {
+			return m.scheduled, true
 		}
 	case "TimeToLive":
 		if h := m.env.Header; h != nil && h.TTL != nil {
 			return *h.TTL, true
 		}
 	case "ExpiresAtUtc":
-		if !p.AbsoluteExpiryTime.IsZero() {
+		if p != nil && !p.AbsoluteExpiryTime.IsZero() {
 			return p.AbsoluteExpiryTime, true
+		}
+		if !m.expiresAt.IsZero() {
+			return m.expiresAt, true
 		}
 	}
 	return nil, false
@@ -496,6 +661,7 @@ func (m *envMessage) SetProperty(scope filter.Scope, name string, v any) error {
 		}
 		m.env.ApplicationProperties = append(props, encoding.MapEntry{Key: name, Value: amqpValue(v)})
 		m.env.ApplicationPropertiesModified = true
+		m.indexed = false
 		return nil
 	}
 	if m.env.Properties == nil {
@@ -532,6 +698,7 @@ func (m *envMessage) RemoveProperty(name string) {
 	if i := findProperty(props, name); i >= 0 {
 		m.env.ApplicationProperties = append(props[:i:i], props[i+1:]...)
 		m.env.ApplicationPropertiesModified = true
+		m.indexed = false
 	}
 }
 

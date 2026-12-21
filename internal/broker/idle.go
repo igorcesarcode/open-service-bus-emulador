@@ -36,18 +36,13 @@ func idleDeadline(e *Entity, at int64) int64 {
 // sweepIdle deletes the entities idle for their AutoDeleteOnIdle and
 // forgets expired message ids. It returns the next idle deadline, or 0.
 func (b *Broker) sweepIdle(ctx context.Context, now int64) (int64, error) {
-	var candidates, dedup []*Entity
-	for _, e := range b.entitySnapshot() {
-		if autoDeletes(e) {
-			candidates = append(candidates, e)
-		}
-		if e.Properties.RequiresDuplicateDetection && e.Kind != KindSubscription {
-			dedup = append(dedup, e)
-		}
+	rt := b.routes.Load()
+	if rt == nil || (len(rt.autoDelete) == 0 && len(rt.dedup) == 0) {
+		return 0, nil
 	}
-	if len(dedup) > 0 && time.UnixMilli(now).Sub(b.lastPurge) >= purgeInterval {
-		b.lastPurge = time.UnixMilli(now)
-		for _, e := range dedup {
+	if len(rt.dedup) > 0 && now-b.lastPurge.Load() >= purgeInterval.Milliseconds() {
+		b.lastPurge.Store(now)
+		for _, e := range rt.dedup {
 			until := now - e.Properties.DuplicateDetectionHistoryTimeWindow.Milliseconds()
 			for n := purgeBatch; n == purgeBatch; {
 				err := b.store.Write(ctx, func(tx *store.Tx) (err error) {
@@ -60,27 +55,12 @@ func (b *Broker) sweepIdle(ctx context.Context, now int64) (int64, error) {
 			}
 		}
 	}
-	if len(candidates) == 0 {
+	if len(rt.autoDelete) == 0 {
 		return 0, nil
 	}
-	accessed := map[int64]int64{}
-	err := b.store.Read(ctx, func(tx *store.Tx) error {
-		rows, err := tx.Activity()
-		for _, r := range rows {
-			accessed[r.ID] = r.AccessedAt
-		}
-		return err
-	})
-	if err != nil {
-		return 0, err
-	}
 	var next int64
-	for _, e := range candidates {
-		at, ok := accessed[e.id]
-		if !ok {
-			continue
-		}
-		at = b.act.latest(e.id, at)
+	for _, e := range rt.autoDelete {
+		at := e.accessedAt().UnixMilli()
 		deadline := idleDeadline(e, at)
 		if deadline > now {
 			if next == 0 || deadline < next {
@@ -116,7 +96,9 @@ func (b *Broker) deleteIfIdle(ctx context.Context, e *Entity, now int64) error {
 	if err != nil {
 		return err
 	}
-	at = b.act.latest(e.id, at)
+	if current.state != nil {
+		at = current.state.latest(at)
+	}
 	if idleDeadline(current, at) > now {
 		return nil
 	}
@@ -128,7 +110,17 @@ func (b *Broker) deleteIfIdle(ctx context.Context, e *Entity, now int64) error {
 // auto-delete on idle starts over, as it does after a Geo-Replication
 // promotion.
 func (b *Broker) RestartIdleTimers(ctx context.Context) error {
-	err := b.store.Write(ctx, func(tx *store.Tx) error { return tx.TouchAll(b.nowMillis()) })
+	now := b.nowMillis()
+	err := b.store.Write(ctx, func(tx *store.Tx) error { return tx.TouchAll(now) })
+	if err == nil {
+		if rt := b.routes.Load(); rt != nil {
+			for _, e := range rt.byID {
+				if e.state != nil {
+					e.state.touch(now)
+				}
+			}
+		}
+	}
 	b.wakeTimers()
 	return err
 }

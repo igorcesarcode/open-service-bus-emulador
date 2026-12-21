@@ -105,7 +105,7 @@ func (n *Namespace) Apply(ctx context.Context, queues []Queue, topics []Topic, p
 			if err != nil && !dryRun {
 				return out, err
 			}
-			if err == nil && sameRules(cur, s.Rules) {
+			if err == nil && broker.SameRules(cur, s.Rules) {
 				continue
 			}
 			out = append(out, Change{Action: "update", Kind: broker.KindSubscription, Path: c.Path, Detail: "rules"})
@@ -137,22 +137,6 @@ func (n *Namespace) Apply(ctx context.Context, queues []Queue, topics []Topic, p
 		}
 	}
 	return out, nil
-}
-
-// sameRules reports whether two rule lists hold the same rules in the same
-// order.
-func sameRules(a, b []broker.Rule) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		x, y := a[i], b[i]
-		x.CreatedAt, y.CreatedAt = time.Time{}, time.Time{}
-		if !reflect.DeepEqual(x, y) {
-			return false
-		}
-	}
-	return true
 }
 
 // differing names the properties in which a and b differ.
