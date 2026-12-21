@@ -18,10 +18,12 @@ type Session struct {
 
 // Session returns the session row, or ErrNotFound.
 func (t *Tx) Session(entityID int64, sessionID string) (*Session, error) {
+	row, err := t.queryRowID(stmtSelectSession, entityID, sessionID)
+	if err != nil {
+		return nil, err
+	}
 	s := &Session{EntityID: entityID, SessionID: sessionID}
-	err := t.queryRow(`SELECT state, lock_token, locked_until, updated_at FROM sessions
-		WHERE entity_id = ? AND session_id = ?`, entityID, sessionID).
-		Scan(&s.State, &s.LockToken, &s.LockedUntil, &s.UpdatedAt)
+	err = row.Scan(&s.State, &s.LockToken, &s.LockedUntil, &s.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -33,11 +35,7 @@ func (t *Tx) Session(entityID int64, sessionID string) (*Session, error) {
 
 // PutSession inserts or replaces a session row.
 func (t *Tx) PutSession(s *Session) error {
-	_, err := t.exec(`INSERT INTO sessions (entity_id, session_id, state, lock_token, locked_until, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT (entity_id, session_id) DO UPDATE SET
-			state = excluded.state, lock_token = excluded.lock_token,
-			locked_until = excluded.locked_until, updated_at = excluded.updated_at`,
+	_, err := t.execID(stmtPutSession,
 		s.EntityID, s.SessionID, nullBytes(s.State), nullBytes(s.LockToken), s.LockedUntil, s.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("store: put session %s: %w", s.SessionID, err)
@@ -47,36 +45,104 @@ func (t *Tx) PutSession(s *Session) error {
 
 // NextAvailableSession returns the session of the oldest deliverable
 // message whose session is not locked, if any.
+//
+// Fast path: checks the earliest unlocked message in messages_ready (O(1)).
+// When that message's session is currently locked, falls back to a loose index
+// scan over messages_session_ready (O(distinct sessions), skipping arbitrarily
+// long backlogs of locked head sessions). Also checks lapsed message locks if
+// any exist.
 func (t *Tx) NextAvailableSession(entityID int64, subqueue int, now int64) (string, bool, error) {
-	var id string
-	err := t.queryRow(`SELECT m.session_id FROM messages m
-		LEFT JOIN sessions s ON s.entity_id = m.entity_id AND s.session_id = m.session_id
-		WHERE m.entity_id = +? AND m.subqueue = +? AND m.state = 0 AND m.visible_at <= ?
-			AND m.locked_until <= ? AND m.session_id IS NOT NULL
-			AND (s.locked_until IS NULL OR s.locked_until <= ?)
-		ORDER BY m.seq LIMIT 1`, entityID, subqueue, now, now, now).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
+	var (
+		readySID string
+		readySeq int64
+		hasReady bool
+	)
+
+	row, err := t.queryRowID(stmtNextSessionHead, entityID, subqueue, now, now)
 	if err != nil {
 		return "", false, err
 	}
-	return id, true, nil
+	var headSID string
+	var headSeq, headSessLock int64
+	err = row.Scan(&headSID, &headSeq, &headSessLock)
+	switch {
+	case err == nil:
+		if headSessLock <= now {
+			readySID, readySeq, hasReady = headSID, headSeq, true
+		} else {
+			// Head session is locked: skip locked sessions via loose index scan.
+			srow, serr := t.queryRowID(stmtNextSessionSkipLocked,
+				entityID, subqueue,
+				entityID, subqueue,
+				entityID, subqueue, now, now,
+				entityID, now)
+			if serr != nil {
+				return "", false, serr
+			}
+			serr = srow.Scan(&readySID, &readySeq)
+			if serr == nil {
+				hasReady = true
+			} else if !errors.Is(serr, sql.ErrNoRows) {
+				return "", false, serr
+			}
+		}
+	case errors.Is(err, sql.ErrNoRows):
+	default:
+		return "", false, err
+	}
+
+	// Check lapsed message locks only when some message lock has actually lapsed.
+	lapsed, err := t.HasLapsedLocks(now)
+	if err != nil {
+		return "", false, err
+	}
+	if lapsed {
+		lrow, err := t.queryRowID(stmtNextSessionLapsed, now, entityID, subqueue, now, now)
+		if err != nil {
+			return "", false, err
+		}
+		var lsid string
+		var lseq int64
+		if err := lrow.Scan(&lsid, &lseq); err == nil {
+			if !hasReady || lseq < readySeq {
+				return lsid, true, nil
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return "", false, err
+		}
+	}
+	return readySID, hasReady, nil
 }
 
 // SetSessionMessageLocks sets the lock expiry of every message of a session
 // that is currently locked, so message locks follow the session lock.
 func (t *Tx) SetSessionMessageLocks(entityID int64, sessionID string, lockedUntil, now int64) error {
-	_, err := t.exec(`UPDATE messages SET locked_until = ?
-		WHERE entity_id = ? AND subqueue IN (0, 1, 2) AND session_id = ? AND lock_token IS NOT NULL AND locked_until > 0 AND locked_until > ?`,
-		lockedUntil, entityID, sessionID, now)
+	_, err := t.execID(stmtSetSessionMsgLocks, lockedUntil, entityID, sessionID, now)
+	if err == nil && !t.readOnly {
+		if lockedUntil > 0 {
+			t.delta.minLock = minPos(t.delta.minLock, lockedUntil)
+		}
+		t.delta.lockOps = append(t.delta.lockOps, lockOp{
+			kind:        lockOpSessionRenew,
+			entityID:    entityID,
+			sessionID:   sessionID,
+			lockedUntil: lockedUntil,
+			now:         now,
+		})
+	}
 	return err
 }
 
 // UnlockSessionMessages releases the message locks held through a session.
 func (t *Tx) UnlockSessionMessages(entityID int64, sessionID string) error {
-	_, err := t.exec(`UPDATE messages SET lock_token = NULL, locked_until = 0
-		WHERE entity_id = ? AND subqueue IN (0, 1, 2) AND session_id = ? AND lock_token IS NOT NULL`, entityID, sessionID)
+	_, err := t.execID(stmtUnlockSessionMsgs, entityID, sessionID)
+	if err == nil && !t.readOnly {
+		t.delta.lockOps = append(t.delta.lockOps, lockOp{
+			kind:      lockOpSessionUnlock,
+			entityID:  entityID,
+			sessionID: sessionID,
+		})
+	}
 	return err
 }
 
@@ -89,15 +155,9 @@ func (t *Tx) ListSessions(entityID int64, updatedAfter int64, skip, top int) ([]
 		err  error
 	)
 	if updatedAfter == 0 {
-		rows, err = t.query(`SELECT session_id FROM messages
-				WHERE entity_id = ? AND subqueue = 0 AND session_id IS NOT NULL
-			UNION
-			SELECT session_id FROM sessions WHERE entity_id = ? AND state IS NOT NULL
-			ORDER BY 1 LIMIT ? OFFSET ?`, entityID, entityID, top, skip)
+		rows, err = t.queryID(stmtListSessionsAll, entityID, entityID, top, skip)
 	} else {
-		rows, err = t.query(`SELECT session_id FROM sessions
-			WHERE entity_id = ? AND updated_at > ? AND state IS NOT NULL
-			ORDER BY 1 LIMIT ? OFFSET ?`, entityID, updatedAfter, top, skip)
+		rows, err = t.queryID(stmtListSessionsAfter, entityID, updatedAfter, top, skip)
 	}
 	if err != nil {
 		return nil, err

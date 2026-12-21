@@ -280,11 +280,12 @@ func TestEntitySizes(t *testing.T) {
 	if got := size(st); got != 30 {
 		t.Errorf("size after update and delete = %d, want 30", got)
 	}
-	// Totals are recomputed when the store opens.
-	st.Write(ctx, func(tx *Tx) error {
-		_, err := tx.tx.Exec(`UPDATE entity_sizes SET size_bytes = 999`)
-		return err
-	})
+	// Totals are recomputed from stored messages when the store opens.
+	st.cache.mu.Lock()
+	if es := st.cache.stats[e.ID]; es != nil {
+		es.sizeBytes[0] = 999
+	}
+	st.cache.mu.Unlock()
 	st.Close()
 	st, err = Open(ctx, path)
 	if err != nil {
@@ -583,21 +584,42 @@ func TestNarrowUpdatesAndCounts(t *testing.T) {
 }
 
 // TestHotQueriesUseIndexes guards the plans of the queries that run per
-// message or per timer run, so a change to them does not bring back scans.
+// message or per timer run, so a change to them does not bring back scans or
+// temp B-trees on hot paths.
 func TestHotQueriesUseIndexes(t *testing.T) {
 	s := openStores(t)["memory"]
 	ctx := context.Background()
-	for _, tc := range []struct{ name, query, want string }{
-		{"peek", `SELECT id FROM messages WHERE entity_id = +1 AND subqueue = +1 AND seq >= 0 ORDER BY seq`, "messages_entity_subqueue_seq"},
-		{"available", `SELECT id FROM messages WHERE entity_id = +1 AND subqueue = +0 AND state = 0 AND visible_at <= 5 AND locked_until <= 5 ORDER BY seq`, "messages_order"},
-		{"session locks", `UPDATE messages SET lock_token = NULL, locked_until = 0 WHERE entity_id = 1 AND subqueue IN (0, 1, 2) AND session_id = 'x' AND lock_token IS NOT NULL`, "messages_by_session"},
-		{"ready", `SELECT id FROM messages WHERE entity_id = +1 AND subqueue = +0 AND state = 0 AND lock_token IS NULL AND visible_at <= 5 AND locked_until <= 5 ORDER BY seq LIMIT 10`, "messages_ready"},
-		{"ready in a session", `SELECT id FROM messages WHERE entity_id = +1 AND subqueue = +0 AND state = 0 AND lock_token IS NULL AND visible_at <= 5 AND locked_until <= 5 AND session_id = +'x' ORDER BY seq LIMIT 10`, "messages_by_session"},
-		{"lapsed locks", `SELECT id FROM messages INDEXED BY messages_locked WHERE entity_id = +1 AND subqueue = +0 AND state = 0 AND locked_until > 0 AND locked_until <= 5 AND visible_at <= 5 ORDER BY seq LIMIT 10`, "messages_locked"},
-		{"purge duplicates", `SELECT message_id FROM duplicates WHERE entity_id = +1 AND seen_at <= 5 ORDER BY seen_at, message_id LIMIT 10`, "duplicates_seen"},
-		{"session timers", `SELECT entity_id FROM sessions WHERE locked_until > 0 AND locked_until > 1 AND locked_until <= 9`, "sessions_locked"},
+	for _, tc := range []struct {
+		name, query, want string
+		args              []any
+		forbidTempBTree   bool
+	}{
+		{"peek", stmtSQL[stmtPeek], "messages_entity_subqueue_seq", []any{1, 1, 0, 10}, true},
+		{"peek session", stmtSQL[stmtPeekSession], "messages_by_session", []any{1, 0, "x", 0, 10}, true},
+		{"ready", stmtSQL[stmtAvailableReady], "messages_ready", []any{1, 0, 5, 5, 10}, true},
+		{"ready in a session", stmtSQL[stmtAvailableReadySession], "messages_session_ready", []any{1, 0, "x", 5, 5, 10}, true},
+		{"lapsed locks", stmtSQL[stmtAvailableLapsed], "messages_locked", []any{1, 0, 5, 5, 10}, false},
+		{"has available", stmtSQL[stmtHasAvailable], "messages_ready", []any{1, 0, 5, 5}, true},
+		{"has available session", stmtSQL[stmtHasAvailableSession], "messages_session_ready", []any{1, 0, "x", 5, 5}, true},
+		{"lock lookup", stmtSQL[stmtMessageHeaderByLock], "messages_lock", []any{[]byte("tok")}, true},
+		{"session unlock", stmtSQL[stmtUnlockSessionMsgs], "messages_session_locked", []any{1, "x"}, true},
+		{"session renew locks", stmtSQL[stmtSetSessionMsgLocks], "messages_session_locked", []any{10, 1, "x", 5}, true},
+		{"next session head", stmtSQL[stmtNextSessionHead], "messages_ready", []any{1, 0, 5, 5}, true},
+		{"next session skip locked", stmtSQL[stmtNextSessionSkipLocked], "messages_session_ready", []any{1, 0, 1, 0, 1, 0, 5, 5, 1, 5}, false},
+		{"scheduled by seq", `SELECT id FROM messages WHERE id IN (
+			SELECT id FROM messages WHERE entity_id = +1 AND state = 2 AND seq IN (1, 2)
+			UNION
+			SELECT id FROM messages WHERE entity_id = +1 AND state = 2 AND origin_seq > 0 AND origin_seq IN (1, 2)
+		) AND subqueue = 0 ORDER BY seq`, "messages_scheduled_seq", nil, false},
+		{"delete oldest", stmtSQL[stmtSelectOldest], "messages_entity_subqueue_seq", []any{1, 0, 5, 5, 10}, true},
+		{"delete oldest session", stmtSQL[stmtSelectOldestSession], "messages_by_session", []any{1, 0, "x", 5, 5, 10}, true},
+		{"purge duplicates", stmtSQL[stmtSelectPurgeDuplicates], "duplicates_seen", []any{1, 5, 10}, true},
+		{"session timers", stmtSQL[stmtLockLapsedEntities], "sessions_locked", []any{1, 9, 1, 9}, false},
+		{"release lapsed select", stmtSQL[stmtSelectLapsedLocks], "COVERING INDEX messages_locked", []any{5, 10}, false},
+		{"timer probe", stmtSQL[stmtTimerProbe], "messages_scheduled", []any{5, 1, 5}, true},
+		{"activity entries", `SELECT id, time, actor, operation, entity, status, detail FROM activity_log WHERE time >= 5 ORDER BY time DESC, id DESC LIMIT +10`, "activity_log_time_id", nil, true},
 	} {
-		rows, err := s.write.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query)
+		rows, err := s.wconn.conn.QueryContext(ctx, "EXPLAIN QUERY PLAN "+tc.query, tc.args...)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -611,13 +633,23 @@ func TestHotQueriesUseIndexes(t *testing.T) {
 			plan += detail + "\n"
 		}
 		rows.Close()
-		if !strings.Contains(plan, tc.want) || strings.Contains(plan, "SCAN") {
-			t.Errorf("%s plan:\n%s\nwant a search on %s and no scan", tc.name, plan, tc.want)
+		if !strings.Contains(plan, tc.want) {
+			t.Errorf("%s plan:\n%s\nwant %q", tc.name, plan, tc.want)
+		}
+		for _, bad := range []string{"SCAN messages", "SCAN sessions", "SCAN duplicates", "SCAN activity_log"} {
+			if strings.Contains(plan, bad) {
+				t.Errorf("%s plan has table scan (%s):\n%s", tc.name, bad, plan)
+			}
+		}
+		if tc.forbidTempBTree && strings.Contains(plan, "TEMP B-TREE") {
+			t.Errorf("%s plan uses unexpected TEMP B-TREE:\n%s", tc.name, plan)
 		}
 	}
-	var n int
-	if err := s.write.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name = 'messages_seq'`).Scan(&n); err != nil || n != 0 {
-		t.Errorf("messages_seq exists (%d, %v); it was replaced", n, err)
+	for _, removed := range []string{"messages_seq", "messages_session", "messages_order", "entity_sizes", "entity_counts"} {
+		var n int
+		if err := s.wconn.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name = ?`, removed).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s exists (%d, %v); it was replaced/removed", removed, n, err)
+		}
 	}
 }
 
@@ -815,7 +847,7 @@ func TestPurgeMessageIDsInBatches(t *testing.T) {
 // scanCounts counts by reading every message, which is what CountMessages did
 // before the counts were kept by triggers.
 func scanCounts(tx *Tx, entityID int64) (map[[2]int64]int64, error) {
-	rows, err := tx.query(`SELECT subqueue, state, COUNT(*) FROM messages WHERE entity_id = ? GROUP BY subqueue, state`, entityID)
+	rows, err := tx.queryDyn(false, `SELECT subqueue, state, COUNT(*) FROM messages WHERE entity_id = ? GROUP BY subqueue, state`, entityID)
 	if err != nil {
 		return nil, err
 	}
@@ -916,12 +948,13 @@ func TestEntityCountsFollowMessages(t *testing.T) {
 				if err := tx.DeleteMessage(ms[5].ID); err != nil {
 					return err
 				}
-				return tx.DeleteAllMessages(a.ID, SubqueueDeadLetter)
+				_, err := tx.DeleteOldest(a.ID, SubqueueDeadLetter, 100, 100, 10, "")
+				return err
 			})
 			check("delete")
 			// A rolled back write changes nothing.
 			s.Write(ctx, func(tx *Tx) error {
-				tx.DeleteAllMessages(a.ID, SubqueueActive)
+				tx.DeleteOldest(a.ID, SubqueueActive, 100, 100, 100, "")
 				return context.Canceled
 			})
 			check("rollback")
@@ -1016,5 +1049,713 @@ func TestAfterCommitRunsOnlyOnCommit(t *testing.T) {
 	}
 	if len(ran) != 1 || ran[0] != "committed" {
 		t.Errorf("AfterCommit ran %v, want only [committed]", ran)
+	}
+}
+
+func TestGroupCommitSavepointRollbackCaches(t *testing.T) {
+	for name, s := range openStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			q := &Entity{Kind: "queue", Path: "q", Name: "Q", Props: []byte("{}")}
+			if err := s.Write(ctx, func(tx *Tx) error { return tx.InsertEntity(q) }); err != nil {
+				t.Fatal(err)
+			}
+
+			// Hold the active writer briefly so sibling writes queue into one commitGroup.
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = s.Write(ctx, func(tx *Tx) error {
+					close(entered)
+					<-release
+					return nil
+				})
+			}()
+			<-entered
+
+			// Queue 4 concurrent writes that will share a single commitGroup:
+			// 1: succeeds (allocates seq, inserts + locks message)
+			// 2: fails after mutating seq, stats, locks, minLocked (savepoint rollback)
+			// 3: panics after mutating seq + stats (recovered + savepoint rollback)
+			// 4: succeeds (allocates seq, inserts message)
+			errs := make([]error, 4)
+			var goodTok = []byte("good-token-00001")
+			var badTok = []byte("bad--token-00002")
+			for idx := range 4 {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					errs[i] = s.Write(ctx, func(tx *Tx) error {
+						seq, err := tx.AllocSequence(q.ID, 1)
+						if err != nil {
+							return err
+						}
+						m := &Message{EntityID: q.ID, Seq: seq, EnqueuedAt: 10, VisibleAt: 10, Payload: []byte("abcd")}
+						if i == 0 {
+							m.LockToken = goodTok
+							m.LockedUntil = 5000
+						}
+						if i == 1 {
+							m.LockToken = badTok
+							m.LockedUntil = 1 // would pollute minLocked if not rolled back
+						}
+						if err := tx.InsertMessage(m); err != nil {
+							return err
+						}
+						switch i {
+						case 1:
+							return errors.New("intentional failure")
+						case 2:
+							panic("intentional panic")
+						}
+						return nil
+					})
+				}(idx)
+			}
+			// Wait until all 4 followers have queued before releasing the leader.
+			for {
+				s.qmu.Lock()
+				n := len(s.queue)
+				s.qmu.Unlock()
+				if n == 4 {
+					break
+				}
+				runtime.Gosched()
+			}
+			close(release)
+			wg.Wait()
+
+			if errs[0] != nil || errs[3] != nil {
+				t.Fatalf("succeeding writes failed: %v, %v", errs[0], errs[3])
+			}
+			if errs[1] == nil || errs[2] == nil {
+				t.Fatalf("failing/panicking writes should fail: %v, %v", errs[1], errs[2])
+			}
+
+			// Verify stats, sequences, locks, and minLocked match exact SQL state.
+			fc, err := s.FastCounts(q.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fc.Active != 2 || fc.SizeBytes != 8 {
+				t.Errorf("FastCounts = %+v, want Active=2 SizeBytes=8", fc)
+			}
+			err = s.Read(ctx, func(tx *Tx) error {
+				c, err := tx.CountMessages(q.ID)
+				if err != nil {
+					return err
+				}
+				if c != fc {
+					t.Errorf("CountMessages %+v != FastCounts %+v", c, fc)
+				}
+				want, err := scanCounts(tx, q.ID)
+				if err != nil {
+					return err
+				}
+				if want[[2]int64{SubqueueActive, StateActive}] != 2 {
+					t.Errorf("SQL count = %v, want 2", want)
+				}
+				next, err := tx.AllocSequenceNext(q.ID)
+				if err != nil {
+					return err
+				}
+				if next != 3 {
+					t.Errorf("AllocSequenceNext = %d, want 3 (only 2 committed)", next)
+				}
+				if _, err := tx.MessageHeaderByLock(goodTok); err != nil {
+					t.Errorf("good lock missing: %v", err)
+				}
+				if _, err := tx.MessageHeaderByLock(badTok); !errors.Is(err, ErrNotFound) {
+					t.Errorf("rolled-back lock returned %v, want ErrNotFound", err)
+				}
+				lapsed, err := tx.HasLapsedLocks(100)
+				if err != nil || lapsed {
+					t.Errorf("HasLapsedLocks(100) = %v, %v; want false (rolled-back lock must not leak)", lapsed, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLargePayloadOverflowBlobs(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "blobs.db")
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := &Entity{Kind: "queue", Path: "q", Name: "Q", Props: []byte("{}")}
+	big64 := make([]byte, 64*1024)
+	for i := range big64 {
+		big64[i] = byte(i%251 + 1)
+	}
+	big80 := make([]byte, 80*1024)
+	for i := range big80 {
+		big80[i] = byte((i*7)%251 + 1)
+	}
+	small := []byte("small-inline")
+
+	var mBig, mSmall *Message
+	err = st.Write(ctx, func(tx *Tx) error {
+		if err := tx.InsertEntity(q); err != nil {
+			return err
+		}
+		mBig = &Message{EntityID: q.ID, Seq: 1, EnqueuedAt: 1, VisibleAt: 1, Payload: big64}
+		mSmall = &Message{EntityID: q.ID, Seq: 2, EnqueuedAt: 1, VisibleAt: 1, Payload: small}
+		if err := tx.InsertMessage(mBig); err != nil {
+			return err
+		}
+		return tx.InsertMessage(mSmall)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify 1 row in message_blobs (only the >4KB message).
+	var blobCount int
+	if err := st.wconn.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM message_blobs`).Scan(&blobCount); err != nil || blobCount != 1 {
+		t.Fatalf("message_blobs count = %d, %v; want 1", blobCount, err)
+	}
+	if sz, err := st.FastEntitySize(q.ID); err != nil || sz != int64(len(big64)+len(small)) {
+		t.Fatalf("FastEntitySize = %d, %v; want %d", sz, err, len(big64)+len(small))
+	}
+
+	// Verify Available, Peek, LockMessage, MessageHeaderByLock, MessageByLock, MessagePayload.
+	tok := []byte("blob-tok-0000001")
+	err = st.Write(ctx, func(tx *Tx) error {
+		avail, err := tx.Available(AvailableQuery{EntityID: q.ID, Now: 10, Limit: 10})
+		if err != nil || len(avail) != 2 {
+			return fmt.Errorf("Available = %d, %v", len(avail), err)
+		}
+		if string(avail[0].Payload) != string(big64) || string(avail[1].Payload) != string(small) {
+			return fmt.Errorf("Available payload mismatch: len %d, %d", len(avail[0].Payload), len(avail[1].Payload))
+		}
+		avail[0].LockToken = tok
+		avail[0].LockedUntil = 500
+		avail[0].DeliveryCount = 1
+		if err := tx.LockMessage(avail[0]); err != nil {
+			return err
+		}
+		head, err := tx.MessageHeaderByLock(tok)
+		if err != nil || head.Payload != nil || head.ID != mBig.ID {
+			return fmt.Errorf("MessageHeaderByLock = %+v, %v", head, err)
+		}
+		full, err := tx.MessageByLock(tok)
+		if err != nil || string(full.Payload) != string(big64) {
+			return fmt.Errorf("MessageByLock mismatch: len=%d err=%v", len(full.Payload), err)
+		}
+		pl, err := tx.MessagePayload(mBig.ID)
+		if err != nil || string(pl) != string(big64) {
+			return fmt.Errorf("MessagePayload(big) mismatch: len=%d err=%v", len(pl), err)
+		}
+		pl2, err := tx.MessagePayload(mSmall.ID)
+		if err != nil || string(pl2) != string(small) {
+			return fmt.Errorf("MessagePayload(small) mismatch: %q err=%v", pl2, err)
+		}
+		// Transition big -> small (deletes message_blobs row) then small -> 80KB (inserts).
+		full.Payload = small
+		if err := tx.UpdateMessage(full); err != nil {
+			return err
+		}
+		if sz, _ := tx.EntitySize(q.ID); sz != int64(2*len(small)) {
+			return fmt.Errorf("size after big->small = %d, want %d", sz, 2*len(small))
+		}
+		full.Payload = big80
+		return tx.UpdateMessage(full)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify CopyTo + ApplyBatch replication parity for large blobs.
+	replica, err := Open(ctx, Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	if err := st.CopyTo(ctx, replica, func() {
+		st.SetReplicator(func(_ context.Context, stmts []Stmt) error {
+			return replica.ApplyBatch(ctx, stmts)
+		})
+	}); err != nil {
+		t.Fatalf("CopyTo error: %v", err)
+	}
+	if err := st.Write(ctx, func(tx *Tx) error {
+		return tx.InsertMessage(&Message{EntityID: q.ID, Seq: 3, EnqueuedAt: 1, VisibleAt: 1, Payload: big64})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st.SetReplicator(nil)
+
+	wantSize := int64(len(big80) + len(small) + len(big64))
+	if rsz, err := replica.FastEntitySize(q.ID); err != nil || rsz != wantSize {
+		t.Errorf("replica FastEntitySize = %d, %v; want %d", rsz, err, wantSize)
+	}
+	replica.Read(ctx, func(tx *Tx) error {
+		ps, err := tx.Peek(PeekQuery{EntityID: q.ID, FromSeq: 1, Limit: 10})
+		if err != nil || len(ps) != 3 {
+			t.Fatalf("replica Peek = %d, %v", len(ps), err)
+		}
+		if string(ps[0].Payload) != string(big80) || string(ps[1].Payload) != string(small) || string(ps[2].Payload) != string(big64) {
+			t.Errorf("replica payload mismatch")
+		}
+		return nil
+	})
+
+	// Close & reopen file DB; verify recomputed size and cascade blob deletion.
+	st.Close()
+	st, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if sz, err := st.FastEntitySize(q.ID); err != nil || sz != wantSize {
+		t.Errorf("reopened FastEntitySize = %d, %v; want %d", sz, err, wantSize)
+	}
+	if err := st.Write(ctx, func(tx *Tx) error {
+		return tx.DeleteMessages([]int64{mBig.ID, mSmall.ID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.wconn.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM message_blobs`).Scan(&blobCount); err != nil || blobCount != 1 {
+		t.Errorf("message_blobs count after delete = %d, %v; want 1", blobCount, err)
+	}
+}
+
+func TestWave2BatchAndHelperAPIs(t *testing.T) {
+	for name, s := range openStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			ref := NewRef(s)
+			q := &Entity{Kind: "queue", Path: "q", Name: "Q", Props: []byte("{}")}
+			sq := &Entity{Kind: "queue", Path: "sq", Name: "SQ", Props: []byte("{}")}
+			if err := s.Write(ctx, func(tx *Tx) error {
+				if err := tx.InsertEntity(q); err != nil {
+					return err
+				}
+				return tx.InsertEntity(sq)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Empty HasAvailable & TimerProbe.
+			if has, err := ref.HasAvailable(ctx, AvailableQuery{EntityID: q.ID, Now: 100}); err != nil || has {
+				t.Fatalf("empty HasAvailable = %v, %v; want false", has, err)
+			}
+			if pr, err := ref.TimerProbe(ctx, 100, 0); err != nil || pr.HasDueScheduled || pr.HasExpired || pr.HasLapsedLocks || pr.NextTimer != 0 {
+				t.Fatalf("empty TimerProbe = %+v, %v", pr, err)
+			}
+
+			// InsertMessages (70 inline + 1 large 8KB + 20 scheduled).
+			big8k := make([]byte, 8192)
+			err := s.Write(ctx, func(tx *Tx) error {
+				first, err := tx.AllocSequence(q.ID, 91)
+				if err != nil {
+					return err
+				}
+				ms := make([]*Message, 0, 91)
+				for i := range 70 {
+					ms = append(ms, &Message{EntityID: q.ID, Seq: first + int64(i), EnqueuedAt: 10, VisibleAt: 10, Payload: []byte("abcde")})
+				}
+				ms = append(ms, &Message{EntityID: q.ID, Seq: first + 70, EnqueuedAt: 10, VisibleAt: 10, Payload: big8k})
+				for i := range 20 {
+					ms = append(ms, &Message{EntityID: q.ID, Seq: first + 71 + int64(i), State: StateScheduled, EnqueuedAt: 10, VisibleAt: 500 + int64(i), Payload: []byte("sc")})
+				}
+				return tx.InsertMessages(ms)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fc, err := ref.FastCounts(q.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fc.Active != 71 || fc.Scheduled != 20 || fc.SizeBytes != 70*5+8192+20*2 {
+				t.Fatalf("FastCounts after InsertMessages = %+v", fc)
+			}
+			if has, err := ref.HasAvailable(ctx, AvailableQuery{EntityID: q.ID, Now: 100}); err != nil || !has {
+				t.Fatalf("HasAvailable = %v, %v; want true", has, err)
+			}
+
+			// LockMessages + CompleteBatch (valid, expired, wrong entity, missing, duplicate).
+			var locked []*Message
+			err = s.Write(ctx, func(tx *Tx) error {
+				var err error
+				locked, err = tx.Available(AvailableQuery{EntityID: q.ID, Now: 100, Limit: 20})
+				if err != nil {
+					return err
+				}
+				for i, m := range locked {
+					m.LockToken = []byte(fmt.Sprintf("btok-%011d", i))
+					m.LockedUntil = 1000
+					if i == 1 {
+						m.LockedUntil = 50 // expired at now=100
+					}
+					m.DeliveryCount = 1
+				}
+				return tx.LockMessages(locked)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// CompleteBatch with valid[0], expired[1], valid[2], duplicate valid[0], missing, wrong-entity.
+			err = s.Write(ctx, func(tx *Tx) error {
+				res, err := tx.CompleteBatch(q.ID, SubqueueActive, [][]byte{
+					locked[0].LockToken,
+					locked[1].LockToken,
+					locked[2].LockToken,
+					locked[0].LockToken, // duplicate in same batch
+					[]byte("missing-tok"),
+				}, 100)
+				if err != nil {
+					return err
+				}
+				if res[0].Err != nil || res[0].Message == nil || res[0].Message.ID != locked[0].ID {
+					t.Errorf("res[0] = %+v, want success", res[0])
+				}
+				if !errors.Is(res[1].Err, ErrNotFound) || !res[1].Expired {
+					t.Errorf("res[1] = %+v, want expired ErrNotFound", res[1])
+				}
+				if res[2].Err != nil || res[2].Message.ID != locked[2].ID {
+					t.Errorf("res[2] = %+v, want success", res[2])
+				}
+				if !errors.Is(res[3].Err, ErrNotFound) || res[3].Expired {
+					t.Errorf("res[3] (dup) = %+v, want ErrNotFound", res[3])
+				}
+				if !errors.Is(res[4].Err, ErrNotFound) {
+					t.Errorf("res[4] (missing) = %+v, want ErrNotFound", res[4])
+				}
+				// DeferMessage on locked[3].
+				return tx.DeferMessage(locked[3].ID)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fc, _ = ref.FastCounts(q.ID)
+			if fc.Active != 68 || fc.Deferred != 1 {
+				t.Errorf("counts after CompleteBatch+Defer = %+v, want Active=68 Deferred=1", fc)
+			}
+
+			// DueScheduledHeaders + ActivateMessages.
+			err = s.Write(ctx, func(tx *Tx) error {
+				hdrs, err := tx.DueScheduledHeaders(600, 50)
+				if err != nil || len(hdrs) != 20 {
+					return fmt.Errorf("DueScheduledHeaders = %d, %v; want 20", len(hdrs), err)
+				}
+				ids := make([]int64, len(hdrs))
+				for i, h := range hdrs {
+					if h.Payload != nil {
+						return fmt.Errorf("DueScheduledHeaders loaded payload")
+					}
+					ids[i] = h.ID
+				}
+				return tx.ActivateMessages(ids)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fc, _ = ref.FastCounts(q.ID)
+			if fc.Scheduled != 0 || fc.Active != 88 {
+				t.Errorf("counts after ActivateMessages = %+v, want Active=88 Scheduled=0", fc)
+			}
+
+			// ReleaseLapsedLocks clears locked[1] (LockedUntil=50), then TimerProbe sees NextTimer=1000.
+			err = s.Write(ctx, func(tx *Tx) error {
+				ents, n, err := tx.ReleaseLapsedLocks(100, 50)
+				if err != nil || n != 1 || len(ents) != 1 || ents[0] != q.ID {
+					return fmt.Errorf("ReleaseLapsedLocks = %v, %d, %v", ents, n, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr, err := ref.TimerProbe(ctx, 100, 90)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pr.HasDueScheduled || pr.HasExpired || pr.HasLapsedLocks || pr.NextTimer != 1000 {
+				t.Errorf("TimerProbe = %+v, want NextTimer=1000 and no due work", pr)
+			}
+
+			// Test expired-but-locked vs expired-unlocked in TimerProbe & ExpiredHeaders.
+			err = s.Write(ctx, func(tx *Tx) error {
+				return tx.InsertMessage(&Message{
+					EntityID: q.ID, Seq: 500, EnqueuedAt: 10, VisibleAt: 10, ExpiresAt: 80,
+					LockToken: []byte("exp-locked-00001"), LockedUntil: 900, Payload: []byte("e"),
+				})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr, err = ref.TimerProbe(ctx, 100, 90)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pr.HasExpired || pr.NextTimer != 900 {
+				t.Errorf("TimerProbe(expired-locked) = %+v, want HasExpired=false NextTimer=900", pr)
+			}
+			// Now add an unlocked expired message.
+			err = s.Write(ctx, func(tx *Tx) error {
+				return tx.InsertMessage(&Message{EntityID: q.ID, Seq: 501, EnqueuedAt: 10, VisibleAt: 10, ExpiresAt: 85, Payload: []byte("u")})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pr, err = ref.TimerProbe(ctx, 100, 90)
+			if err != nil || !pr.HasExpired {
+				t.Errorf("TimerProbe(expired-unlocked) = %+v, %v; want HasExpired=true", pr, err)
+			}
+			s.Read(ctx, func(tx *Tx) error {
+				eh, err := tx.ExpiredHeaders(100, 10)
+				if err != nil || len(eh) != 1 || eh[0].Payload != nil || eh[0].Seq != 501 {
+					t.Errorf("ExpiredHeaders = %+v, %v", eh, err)
+				}
+				return nil
+			})
+
+			// NextAvailableSession with 200 locked-head messages in s0, skipping to s1!
+			err = s.Write(ctx, func(tx *Tx) error {
+				ms := make([]*Message, 0, 202)
+				for i := range 200 {
+					ms = append(ms, &Message{EntityID: sq.ID, Seq: int64(i + 1), SessionID: "s0", EnqueuedAt: 1, VisibleAt: 1, Payload: []byte("x")})
+				}
+				ms = append(ms, &Message{EntityID: sq.ID, Seq: 201, SessionID: "s1", EnqueuedAt: 1, VisibleAt: 1, Payload: []byte("x")})
+				ms = append(ms, &Message{EntityID: sq.ID, Seq: 202, SessionID: "s2", EnqueuedAt: 1, VisibleAt: 1, Payload: []byte("x")})
+				if err := tx.InsertMessages(ms); err != nil {
+					return err
+				}
+				// Before locking s0, s0 is next.
+				if sid, ok, err := tx.NextAvailableSession(sq.ID, SubqueueActive, 100); err != nil || !ok || sid != "s0" {
+					return fmt.Errorf("NextAvailableSession(unlocked) = %q, %v, %v; want s0", sid, ok, err)
+				}
+				// Lock s0; now skip-locked CTE must find s1!
+				if err := tx.PutSession(&Session{EntityID: sq.ID, SessionID: "s0", LockToken: []byte("slock"), LockedUntil: 1000, UpdatedAt: 1}); err != nil {
+					return err
+				}
+				if sid, ok, err := tx.NextAvailableSession(sq.ID, SubqueueActive, 100); err != nil || !ok || sid != "s1" {
+					return fmt.Errorf("NextAvailableSession(s0 locked) = %q, %v, %v; want s1", sid, ok, err)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// AddMetrics & SetMetrics batching (70 entries).
+			err = s.Write(ctx, func(tx *Tx) error {
+				ms := make([]Metric, 70)
+				for i := range 70 {
+					ms[i] = Metric{Entity: "q", Minute: int64(100 + i), Name: "IncomingMessages", Value: 5}
+				}
+				if err := tx.AddMetrics(ms); err != nil {
+					return err
+				}
+				if err := tx.AddMetrics(ms[:10]); err != nil {
+					return err
+				}
+				return tx.SetMetrics([]Metric{{Entity: "q", Minute: 100, Name: "ActiveMessages", Value: 42}})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Read(ctx, func(tx *Tx) error {
+				got, err := tx.Metrics("q", 100, 105)
+				if err != nil {
+					return err
+				}
+				foundInc, foundAct := int64(0), int64(0)
+				for _, m := range got {
+					if m.Minute == 100 && m.Name == "IncomingMessages" {
+						foundInc = m.Value
+					}
+					if m.Minute == 100 && m.Name == "ActiveMessages" {
+						foundAct = m.Value
+					}
+				}
+				if foundInc != 10 || foundAct != 42 {
+					t.Errorf("Metrics minute 100: Incoming=%d Active=%d; want 10, 42", foundInc, foundAct)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+func TestMigrateFromV1Schema(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v1.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a full v1.1.1 database with legacy triggers, entity_sizes, entity_counts,
+	// messages_order, and old index shapes (user_version = 0).
+	_, err = raw.Exec(`
+		CREATE TABLE entities (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+			parent_id INTEGER, props TEXT NOT NULL, next_seq INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, accessed_at INTEGER NOT NULL);
+		CREATE TABLE messages (id INTEGER PRIMARY KEY, entity_id INTEGER NOT NULL, subqueue INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL,
+			state INTEGER NOT NULL DEFAULT 0, session_id TEXT, message_id TEXT, enqueued_at INTEGER NOT NULL, visible_at INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL DEFAULT 0, delivery_count INTEGER NOT NULL DEFAULT 0, lock_token BLOB, locked_until INTEGER NOT NULL DEFAULT 0,
+			dead_letter_source TEXT, payload BLOB NOT NULL, origin_seq INTEGER NOT NULL DEFAULT 0, partition INTEGER NOT NULL DEFAULT 0);
+		CREATE INDEX messages_order ON messages(entity_id, subqueue, state, seq);
+		CREATE INDEX messages_by_session ON messages(entity_id, subqueue, session_id, state, seq) WHERE session_id IS NOT NULL;
+		CREATE INDEX messages_locked ON messages(locked_until) WHERE locked_until > 0;
+		CREATE TABLE entity_sizes (entity_id INTEGER PRIMARY KEY, size_bytes INTEGER NOT NULL DEFAULT 0);
+		CREATE TABLE entity_counts (entity_id INTEGER NOT NULL, subqueue INTEGER NOT NULL, state INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (entity_id, subqueue, state)) WITHOUT ROWID;
+		CREATE TRIGGER messages_size_insert AFTER INSERT ON messages BEGIN SELECT 1; END;
+		CREATE TRIGGER messages_count_insert AFTER INSERT ON messages BEGIN SELECT 1; END;
+		CREATE TABLE activity_log (id INTEGER PRIMARY KEY, time INTEGER NOT NULL, actor TEXT NOT NULL, operation TEXT NOT NULL, entity TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL);
+		CREATE INDEX activity_log_time ON activity_log(time);
+		INSERT INTO entities VALUES (1, 'queue', 'orders', 'orders', NULL, '{}', 5, 1, 1, 1);
+		INSERT INTO messages VALUES (1, 1, 0, 1, 0, NULL, 'm1', 1, 1, 0, 0, NULL, 0, NULL, X'01020304', 0, 0);
+		INSERT INTO messages VALUES (2, 1, 0, 2, 2, NULL, 'm2', 1, 500, 0, 0, NULL, 0, NULL, X'0102', 0, 0);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open(v1) error: %v", err)
+	}
+	defer st.Close()
+
+	var ver int
+	if err := st.wconn.conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil || ver != schemaVersion {
+		t.Errorf("user_version = %d, %v; want %d", ver, err, schemaVersion)
+	}
+	for _, gone := range []string{"entity_sizes", "entity_counts", "messages_order", "messages_size_insert", "messages_count_insert", "activity_log_time"} {
+		var n int
+		if err := st.wconn.conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name = ?`, gone).Scan(&n); err != nil || n != 0 {
+			t.Errorf("legacy object %s still exists (%d, %v)", gone, n, err)
+		}
+	}
+	c, err := st.FastCounts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Active != 1 || c.Scheduled != 1 || c.SizeBytes != 6 {
+		t.Errorf("migrated FastCounts = %+v, want Active=1 Scheduled=1 SizeBytes=6", c)
+	}
+	err = st.Read(ctx, func(tx *Tx) error {
+		next, err := tx.AllocSequenceNext(1)
+		if err != nil || next != 5 {
+			t.Errorf("AllocSequenceNext = %d, %v; want 5", next, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkInsertMessagesBatch100(b *testing.B) {
+	ctx := context.Background()
+	s, err := Open(ctx, Memory)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	q := &Entity{Kind: "queue", Path: "q", Name: "Q", Props: []byte("{}")}
+	if err := s.Write(ctx, func(tx *Tx) error { return tx.InsertEntity(q) }); err != nil {
+		b.Fatal(err)
+	}
+	payload := make([]byte, 256)
+	ms := make([]*Message, 100)
+	for i := range ms {
+		ms[i] = &Message{EntityID: q.ID, EnqueuedAt: 1, VisibleAt: 1, Payload: payload}
+	}
+	b.ResetTimer()
+	for range b.N {
+		err := s.Write(ctx, func(tx *Tx) error {
+			first, err := tx.AllocSequence(q.ID, len(ms))
+			if err != nil {
+				return err
+			}
+			for i, m := range ms {
+				m.Seq = first + int64(i)
+			}
+			return tx.InsertMessages(ms)
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFastCounts(b *testing.B) {
+	ctx := context.Background()
+	s, err := Open(ctx, Memory)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	q := &Entity{Kind: "queue", Path: "q", Name: "Q", Props: []byte("{}")}
+	if err := s.Write(ctx, func(tx *Tx) error {
+		if err := tx.InsertEntity(q); err != nil {
+			return err
+		}
+		return tx.InsertMessage(&Message{EntityID: q.ID, Seq: 1, EnqueuedAt: 1, VisibleAt: 1, Payload: []byte("x")})
+	}); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for range b.N {
+		if _, err := s.FastCounts(q.ID); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkHasAvailableEmpty(b *testing.B) {
+	ctx := context.Background()
+	s, err := Open(ctx, Memory)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	q := &Entity{Kind: "queue", Path: "q", Name: "Q", Props: []byte("{}")}
+	if err := s.Write(ctx, func(tx *Tx) error { return tx.InsertEntity(q) }); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for range b.N {
+		if _, err := s.HasAvailable(ctx, AvailableQuery{EntityID: q.ID, Now: 100}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkTimerProbe(b *testing.B) {
+	ctx := context.Background()
+	s, err := Open(ctx, Memory)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	q := &Entity{Kind: "queue", Path: "q", Name: "Q", Props: []byte("{}")}
+	if err := s.Write(ctx, func(tx *Tx) error {
+		if err := tx.InsertEntity(q); err != nil {
+			return err
+		}
+		return tx.InsertMessage(&Message{EntityID: q.ID, Seq: 1, EnqueuedAt: 1, VisibleAt: 1, LockToken: []byte("tok"), LockedUntil: 5000, Payload: []byte("x")})
+	}); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for range b.N {
+		if _, err := s.TimerProbe(ctx, 100, 90); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

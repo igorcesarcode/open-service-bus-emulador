@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -43,18 +42,34 @@ func (s *Store) SetGate(g func() error) {
 }
 
 // ApplyBatch runs the statements of one replicated transaction, in one
-// transaction of this store.
+// transaction of this store, directly on the persistent write connection.
 func (s *Store) ApplyBatch(ctx context.Context, stmts []Stmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.repMu.Lock()
 	defer s.repMu.Unlock()
-	return s.run(ctx, s.write, false, func(tx *Tx) error {
-		for _, st := range stmts {
-			if _, err := tx.execRaw(st.Query, st.Args...); err != nil {
-				return fmt.Errorf("store: replaying %q: %w", firstLine(st.Query), err)
-			}
+
+	if _, err := s.wconn.execID(stmtBeginImmediate); err != nil {
+		return fmt.Errorf("store: begin: %w", err)
+	}
+	for _, st := range stmts {
+		ps, err := s.wconn.dynStmt(st.Query)
+		if err != nil {
+			s.wconn.execID(stmtRollback)
+			return fmt.Errorf("store: replaying %q: %w", firstLine(st.Query), err)
 		}
-		return nil
-	})
+		if _, err := ps.Exec(st.Args...); err != nil {
+			s.wconn.execID(stmtRollback)
+			return fmt.Errorf("store: replaying %q: %w", firstLine(st.Query), err)
+		}
+	}
+	if _, err := s.wconn.execID(stmtCommit); err != nil {
+		s.wconn.execID(stmtRollback)
+		return fmt.Errorf("store: commit: %w", err)
+	}
+	s.cache.invalidateForReplay()
+	return nil
 }
 
 func firstLine(q string) string {
@@ -66,8 +81,11 @@ func firstLine(q string) string {
 }
 
 // tables lists the tables a copy has to carry.
-func tables(ctx context.Context, db *sql.DB) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+func tables(ctx context.Context, h *connHandle) ([]string, error) {
+	if err := h.ensureOpen(); err != nil {
+		return nil, err
+	}
+	rows, err := h.conn.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -83,32 +101,26 @@ func tables(ctx context.Context, db *sql.DB) ([]string, error) {
 	return out, rows.Err()
 }
 
-// derived tables are rebuilt from the others after a copy.
-var derived = map[string]bool{"entity_sizes": true, "entity_counts": true}
-
-// Reset deletes every row of the store, to be filled again by a copy.
-func (s *Store) Reset(ctx context.Context) error {
-	s.repMu.Lock()
-	defer s.repMu.Unlock()
-	return s.resetLocked(ctx)
-}
-
 func (s *Store) resetLocked(ctx context.Context) error {
-	names, err := tables(ctx, s.write)
+	names, err := tables(ctx, s.wconn)
 	if err != nil {
 		return err
 	}
-	tx, err := s.write.BeginTx(ctx, nil)
-	if err != nil {
+	if _, err := s.wconn.execID(stmtBeginImmediate); err != nil {
 		return err
 	}
-	defer tx.Rollback()
 	for _, n := range names {
-		if _, err := tx.Exec(`DELETE FROM "` + n + `"`); err != nil {
+		if _, err := s.wconn.conn.ExecContext(ctx, `DELETE FROM "`+n+`"`); err != nil {
+			s.wconn.execID(stmtRollback)
 			return err
 		}
 	}
-	return tx.Commit()
+	if _, err := s.wconn.execID(stmtCommit); err != nil {
+		s.wconn.execID(stmtRollback)
+		return err
+	}
+	s.cache.invalidateForReplay()
+	return nil
 }
 
 // CopyTo replaces the contents of dst with those of s, and runs after, if it
@@ -122,43 +134,33 @@ func (s *Store) CopyTo(ctx context.Context, dst *Store, after func()) error {
 	if err := dst.resetLocked(ctx); err != nil {
 		return err
 	}
-	names, err := tables(ctx, s.write)
+	names, err := tables(ctx, s.wconn)
 	if err != nil {
 		return err
 	}
-	out, err := dst.write.BeginTx(ctx, nil)
-	if err != nil {
+	if _, err := dst.wconn.execID(stmtBeginImmediate); err != nil {
 		return err
 	}
-	defer out.Rollback()
-	// Rows reference their entities, which may be copied later.
-	if _, err := out.Exec(`PRAGMA defer_foreign_keys = ON`); err != nil {
+	committed := false
+	defer func() {
+		if !committed {
+			dst.wconn.execID(stmtRollback)
+		}
+	}()
+	// Rows reference their entities or messages, which may be copied later.
+	if _, err := dst.wconn.conn.ExecContext(ctx, `PRAGMA defer_foreign_keys = ON`); err != nil {
 		return err
 	}
 	for _, name := range names {
-		if derived[name] {
-			continue
-		}
-		if err := copyTable(ctx, s.write, out, name); err != nil {
+		if err := copyTable(ctx, s.wconn, dst.wconn, name); err != nil {
 			return fmt.Errorf("store: copying %s: %w", name, err)
 		}
 	}
-	// The totals are recomputed, as at every start.
-	if _, err := out.Exec(`DELETE FROM entity_sizes`); err != nil {
+	if _, err := dst.wconn.execID(stmtCommit); err != nil {
 		return err
 	}
-	if _, err := out.Exec(`INSERT INTO entity_sizes (entity_id, size_bytes)
-		SELECT entity_id, SUM(LENGTH(payload)) FROM messages GROUP BY entity_id`); err != nil {
-		return err
-	}
-	if _, err := out.Exec(`DELETE FROM entity_counts`); err != nil {
-		return err
-	}
-	if _, err := out.Exec(`INSERT INTO entity_counts (entity_id, subqueue, state, n)
-		SELECT entity_id, subqueue, state, COUNT(*) FROM messages GROUP BY entity_id, subqueue, state`); err != nil {
-		return err
-	}
-	if err := out.Commit(); err != nil {
+	committed = true
+	if err := dst.cache.loadFromConn(dst.wconn); err != nil {
 		return err
 	}
 	if after != nil {
@@ -167,8 +169,10 @@ func (s *Store) CopyTo(ctx context.Context, dst *Store, after func()) error {
 	return nil
 }
 
-func copyTable(ctx context.Context, src *sql.DB, dst *sql.Tx, name string) error {
-	rows, err := src.QueryContext(ctx, `SELECT * FROM "`+name+`"`)
+// copyTable copies all rows of name from src to dst using chunked multi-row
+// INSERT statements (up to 64 rows per statement).
+func copyTable(ctx context.Context, src, dst *connHandle, name string) error {
+	rows, err := src.conn.QueryContext(ctx, `SELECT * FROM "`+name+`"`)
 	if err != nil {
 		return err
 	}
@@ -177,30 +181,77 @@ func copyTable(ctx context.Context, src *sql.DB, dst *sql.Tx, name string) error
 	if err != nil {
 		return err
 	}
-	quoted := make([]string, len(cols))
+	ncols := len(cols)
+	quoted := make([]string, ncols)
 	for i, c := range cols {
 		quoted[i] = `"` + c + `"`
 	}
-	insert := `INSERT INTO "` + name + `" (` + strings.Join(quoted, ", ") + `) VALUES (` + placeholders(len(cols)) + `)`
-	stmt, err := dst.PrepareContext(ctx, insert)
+	prefix := `INSERT INTO "` + name + `" (` + strings.Join(quoted, ", ") + `) VALUES `
+	rowTuple := `(` + placeholders(ncols) + `)`
+
+	// Keep bound parameters well below SQLite's MAX_VARIABLE_NUMBER (32766).
+	const batchRows = 64
+	var sb strings.Builder
+	sb.WriteString(prefix)
+	for i := range batchRows {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(rowTuple)
+	}
+	batchStmt, err := dst.conn.PrepareContext(ctx, sb.String())
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
-	vals := make([]any, len(cols))
-	ptrs := make([]any, len(cols))
+	defer batchStmt.Close()
+
+	singleStmt, err := dst.conn.PrepareContext(ctx, prefix+rowTuple)
+	if err != nil {
+		return err
+	}
+	defer singleStmt.Close()
+
+	vals := make([]any, ncols)
+	ptrs := make([]any, ncols)
 	for i := range vals {
 		ptrs[i] = &vals[i]
 	}
+
+	buf := make([]any, 0, batchRows*ncols)
+	buffered := 0
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
 			return err
 		}
-		if _, err := stmt.ExecContext(ctx, vals...); err != nil {
+		// Copy []byte slices because rows.Scan may reuse buffers on some drivers.
+		for _, v := range vals {
+			if b, ok := v.([]byte); ok {
+				cp := make([]byte, len(b))
+				copy(cp, b)
+				buf = append(buf, cp)
+			} else {
+				buf = append(buf, v)
+			}
+		}
+		buffered++
+		if buffered == batchRows {
+			if _, err := batchStmt.ExecContext(ctx, buf...); err != nil {
+				return err
+			}
+			buf = buf[:0]
+			buffered = 0
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range buffered {
+		off := i * ncols
+		if _, err := singleStmt.ExecContext(ctx, buf[off:off+ncols]...); err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	return nil
 }
 
 // Ref is a store that can be replaced while others use it: a Geo-Replication
@@ -228,3 +279,26 @@ func (r *Ref) Read(ctx context.Context, fn func(*Tx) error) error { return r.p.L
 
 // Write runs fn in a write transaction of the current store.
 func (r *Ref) Write(ctx context.Context, fn func(*Tx) error) error { return r.p.Load().Write(ctx, fn) }
+
+// FastCounts returns the message counts of entityID from the current store's
+// in-memory stats cache without opening a database transaction.
+func (r *Ref) FastCounts(entityID int64) (Counts, error) { return r.p.Load().FastCounts(entityID) }
+
+// FastEntitySize returns the total payload bytes stored for entityID from the
+// current store's in-memory stats cache without opening a database transaction.
+func (r *Ref) FastEntitySize(entityID int64) (int64, error) {
+	return r.p.Load().FastEntitySize(entityID)
+}
+
+// HasAvailable reports whether an unlocked or lock-expired deliverable message
+// exists matching q on the current store, using an O(1) in-memory empty fast
+// path and a non-transactional read fallback.
+func (r *Ref) HasAvailable(ctx context.Context, q AvailableQuery) (bool, error) {
+	return r.p.Load().HasAvailable(ctx, q)
+}
+
+// TimerProbe summarizes pending timer work on the current store without
+// reading message payloads or opening a transaction.
+func (r *Ref) TimerProbe(ctx context.Context, now, last int64) (TimerProbeResult, error) {
+	return r.p.Load().TimerProbe(ctx, now, last)
+}

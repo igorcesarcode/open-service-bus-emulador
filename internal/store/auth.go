@@ -9,7 +9,7 @@ type Policy struct {
 
 // Policies returns every shared access policy.
 func (t *Tx) Policies() ([]Policy, error) {
-	rows, err := t.query(`SELECT scope, name, rights, primary_key, secondary_key FROM auth_policies ORDER BY scope, name`)
+	rows, err := t.queryID(stmtSelectPolicies)
 	if err != nil {
 		return nil, err
 	}
@@ -27,14 +27,13 @@ func (t *Tx) Policies() ([]Policy, error) {
 
 // SavePolicy inserts or replaces a policy.
 func (t *Tx) SavePolicy(p Policy) error {
-	_, err := t.exec(`INSERT OR REPLACE INTO auth_policies (scope, name, rights, primary_key, secondary_key) VALUES (?, ?, ?, ?, ?)`,
-		p.Scope, p.Name, p.Rights, p.PrimaryKey, p.SecondaryKey)
+	_, err := t.execID(stmtSavePolicy, p.Scope, p.Name, p.Rights, p.PrimaryKey, p.SecondaryKey)
 	return err
 }
 
 // DeletePolicy removes a policy.
 func (t *Tx) DeletePolicy(scope, name string) error {
-	_, err := t.exec(`DELETE FROM auth_policies WHERE scope = ? AND name = ?`, scope, name)
+	_, err := t.execID(stmtDeletePolicy, scope, name)
 	return err
 }
 
@@ -46,7 +45,7 @@ type Assignment struct {
 
 // Assignments returns every role assignment.
 func (t *Tx) Assignments() ([]Assignment, error) {
-	rows, err := t.query(`SELECT id, principal, role, scope FROM role_assignments ORDER BY id`)
+	rows, err := t.queryID(stmtSelectAssignments)
 	if err != nil {
 		return nil, err
 	}
@@ -64,12 +63,12 @@ func (t *Tx) Assignments() ([]Assignment, error) {
 
 // AddAssignment inserts an assignment unless it exists.
 func (t *Tx) AddAssignment(a Assignment) error {
-	_, err := t.exec(`INSERT OR IGNORE INTO role_assignments (principal, role, scope) VALUES (?, ?, ?)`, a.Principal, a.Role, a.Scope)
+	_, err := t.execID(stmtAddAssignment, a.Principal, a.Role, a.Scope)
 	return err
 }
 
 // DeleteAssignment removes an assignment by id.
 func (t *Tx) DeleteAssignment(id int64) error {
-	_, err := t.exec(`DELETE FROM role_assignments WHERE id = ?`, id)
+	_, err := t.execID(stmtDeleteAssignment, id)
 	return err
 }

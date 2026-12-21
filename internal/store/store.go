@@ -1,10 +1,10 @@
 // Package store persists namespaces, entities and messages in SQLite.
 //
-// All writes go through a single connection, which serializes them without
-// lock contention; reads use a separate pool so peeks and admin queries
-// run concurrently with writes (WAL mode). An in-memory database uses one
-// connection for both, since separate connections would see separate
-// databases.
+// All writes go through a single persistent connection, which serializes them
+// without lock contention and avoids database/sql transaction goroutine and
+// statement-rebinding overhead. File-backed databases use a pool of persistent
+// read connections so peeks and admin queries run concurrently with writes
+// (WAL mode). An in-memory database shares the single persistent connection.
 package store
 
 import (
@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"net/url"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,125 +27,289 @@ import (
 //go:embed schema.sql
 var schema string
 
+// schemaVersion is stored in PRAGMA user_version so already-migrated databases
+// skip DDL and migration checks on startup.
+const schemaVersion = 3
+
+// bgCtx is reused for prepared statements on dedicated connections so
+// database/sql and modernc.org/sqlite never allocate cancel contexts or
+// watcher goroutines per query.
+var bgCtx = context.Background()
+
 // ErrNotFound reports a missing row.
 var ErrNotFound = errors.New("store: not found")
 
+// ErrClosed reports a write or read to a closed store.
+var ErrClosed = errors.New("store: closed")
+
+// Memory is the path that selects an in-memory database.
+const Memory = ":memory:"
+
 // Store is an open database.
 type Store struct {
-	write *sql.DB
-	read  *sql.DB
+	write    *sql.DB
+	read     *sql.DB
+	inMemory bool
 
-	// repMu orders the writes with what follows each of them: the gate
-	// before it and the replicator after it.
+	// wconn is the single persistent write connection, serialized by repMu.
+	wconn *connHandle
+	// rpool holds persistent read connection handles for file-backed stores.
+	rpool chan *connHandle
+
+	// repMu serializes all operations on wconn (writes, ApplyBatch, CopyTo,
+	// and reads on in-memory databases) together with gate checks and replication.
 	repMu sync.Mutex
 
-	// qmu guards the queue of writes waiting for the leader, which is the
-	// caller that is committing.
-	qmu     sync.Mutex
-	queue   []*writeReq
-	leading bool
-	closed  bool
-	leaders sync.WaitGroup
+	// qmu guards the group-commit queue and lifecycle state.
+	qmu        sync.Mutex
+	queue      []*writeReq
+	leading    bool
+	closed     bool
+	drainCh    chan struct{}
+	closeCh    chan struct{}
+	drainWG    sync.WaitGroup
+	readers    sync.WaitGroup
+	readersMu  sync.RWMutex
+	readClosed bool
 
-	// stmts caches prepared statements by database and query text, so that
-	// SQLite parses each statement once per connection instead of on every
-	// call.
-	stmts    sync.Map // stmtKey -> *sql.Stmt
-	stmtSize atomic.Int32
-	writes   atomic.Int64 // calls to Write, for tests
+	// Reusable scratch buffers for commitSolo and commitGroup, owned by the active leader under repMu.
+	soloTx     Tx
+	soloDelta  txDelta
+	groupTx    Tx
+	groupDelta txDelta
+	txDeltaBuf txDelta
+	groupBuf   []*writeReq
+	resultsBuf []error
+	liveBuf    []int
+	okIdxBuf   []int
+
+	cache  storeCache
+	writes atomic.Int64 // calls to Write, for tests
+
 	// repl and gate are set by SetReplicator and SetGate.
 	hookMu sync.RWMutex
 	repl   Replicator
 	gate   func() error
 }
 
-// Memory is the path that selects an in-memory database.
-const Memory = ":memory:"
+// readTxPool recycles lightweight read-only Tx structs (delta == nil).
+var readTxPool = sync.Pool{
+	New: func() any {
+		return &Tx{readOnly: true}
+	},
+}
 
-// pragmas tune SQLite for a single-process server: WAL lets readers run
-// alongside the writer, synchronous=NORMAL drops the per-commit fsync
-// (still crash-safe for the database file in WAL mode), and a larger page
-// cache and mmap keep hot pages out of read(2) calls.
-var pragmas = []string{
-	"journal_mode(WAL)",
-	"synchronous(NORMAL)",
-	"busy_timeout(10000)",
-	"foreign_keys(ON)",
-	"temp_store(MEMORY)",
-	"cache_size(-65536)",
-	"mmap_size(1073741824)",
+// writeReqPool recycles writeReq structs (and their buffered error channels)
+// for contended concurrent writers.
+var writeReqPool = sync.Pool{
+	New: func() any {
+		return &writeReq{done: make(chan error, 1)}
+	},
 }
 
 // Open opens or creates the database at path and applies the schema.
 // Use Memory for a database that lives only as long as the Store.
 func Open(ctx context.Context, path string) (*Store, error) {
-	s := &Store{}
+	s := &Store{
+		inMemory: path == Memory,
+		drainCh:  make(chan struct{}, 1),
+		closeCh:  make(chan struct{}),
+	}
+	s.cache.initMaps()
+
 	var err error
-	if path == Memory {
-		if s.write, err = openDB(":memory:", 1); err != nil {
+	if s.inMemory {
+		if s.write, err = openMemoryDB(); err != nil {
 			return nil, err
 		}
 		s.read = s.write
 	} else {
-		if s.write, err = openDB(path, 1); err != nil {
+		if s.write, err = openWriteDB(path); err != nil {
 			return nil, err
 		}
-		if s.read, err = openDB(path, max(4, runtime.NumCPU())); err != nil {
+	}
+
+	s.wconn = &connHandle{db: s.write}
+	if err := s.wconn.ensureOpen(); err != nil {
+		s.write.Close()
+		return nil, fmt.Errorf("store: write conn: %w", err)
+	}
+	if err := s.initSchema(ctx); err != nil {
+		s.wconn.close()
+		s.write.Close()
+		return nil, err
+	}
+
+	if !s.inMemory {
+		nRead := max(4, runtime.NumCPU())
+		if s.read, err = openReadDB(path, nRead); err != nil {
+			s.wconn.close()
 			s.write.Close()
 			return nil, err
 		}
+		s.rpool = make(chan *connHandle, nRead)
+		for range nRead {
+			s.rpool <- &connHandle{db: s.read}
+		}
 	}
-	if _, err := s.write.ExecContext(ctx, schema); err != nil {
+
+	if err := s.cache.loadFromConn(s.wconn); err != nil {
 		s.Close()
-		return nil, fmt.Errorf("store: applying schema: %w", err)
+		return nil, fmt.Errorf("store: loading cache: %w", err)
 	}
-	if err := s.migrate(ctx); err != nil {
-		s.Close()
-		return nil, err
-	}
+
+	// Single persistent drainer goroutine handles queued writes handed off by a
+	// finishing leader without spawning a goroutine per batch.
+	s.drainWG.Add(1)
+	go s.drainLoop()
+
 	return s, nil
 }
 
-// migrate adds the columns that databases created by earlier versions
-// lack. CREATE TABLE IF NOT EXISTS leaves such tables as they are.
-func (s *Store) migrate(ctx context.Context) error {
-	var n int
-	err := s.write.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'origin_seq'`).Scan(&n)
-	if err != nil {
-		return fmt.Errorf("store: checking the schema: %w", err)
+// initSchema creates or migrates the database schema inside a single
+// transaction, gated by PRAGMA user_version.
+func (s *Store) initSchema(ctx context.Context) error {
+	var ver int
+	if err := s.wconn.conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil {
+		return fmt.Errorf("store: reading user_version: %w", err)
 	}
-	if n == 0 {
-		if _, err := s.write.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN origin_seq INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return fmt.Errorf("store: migrating the schema: %w", err)
+	if ver == schemaVersion {
+		return nil
+	}
+
+	if _, err := s.wconn.conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("store: begin schema migration: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			s.wconn.conn.ExecContext(bgCtx, `ROLLBACK`)
+		}
+	}()
+
+	// Check whether we are upgrading an existing database with a messages table.
+	var hasMessages int
+	if err := s.wconn.conn.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'`).Scan(&hasMessages); err != nil {
+		return fmt.Errorf("store: checking schema: %w", err)
+	}
+	if hasMessages > 0 {
+		if err := s.migrateExisting(ctx); err != nil {
+			return err
 		}
 	}
-	err = s.write.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'partition'`).Scan(&n)
-	if err != nil {
-		return fmt.Errorf("store: checking the schema: %w", err)
+	if _, err := s.wconn.conn.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("store: applying schema: %w", err)
 	}
-	if n == 0 {
-		if _, err := s.write.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN partition INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return fmt.Errorf("store: migrating the schema: %w", err)
+	if _, err := s.wconn.conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+		return fmt.Errorf("store: setting user_version: %w", err)
+	}
+	if _, err := s.wconn.conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("store: committing schema: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+// migrateExisting upgrades an older database in place before schema.sql runs.
+func (s *Store) migrateExisting(ctx context.Context) error {
+	for _, col := range []struct{ name, ddl string }{
+		{"origin_seq", `ALTER TABLE messages ADD COLUMN origin_seq INTEGER NOT NULL DEFAULT 0`},
+		{"partition", `ALTER TABLE messages ADD COLUMN partition INTEGER NOT NULL DEFAULT 0`},
+		{"blob_size", `ALTER TABLE messages ADD COLUMN blob_size INTEGER NOT NULL DEFAULT 0`},
+	} {
+		var n int
+		err := s.wconn.conn.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = ?`, col.name).Scan(&n)
+		if err != nil {
+			return fmt.Errorf("store: checking column %s: %w", col.name, err)
 		}
+		if n == 0 {
+			if _, err := s.wconn.conn.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("store: adding column %s: %w", col.name, err)
+			}
+		}
+	}
+
+	// Drop legacy per-row triggers, derived tables, and superseded indexes so
+	// schema.sql creates the updated index definitions cleanly.
+	const dropLegacy = `
+		DROP TRIGGER IF EXISTS messages_size_insert;
+		DROP TRIGGER IF EXISTS messages_size_delete;
+		DROP TRIGGER IF EXISTS messages_size_update;
+		DROP TRIGGER IF EXISTS messages_count_insert;
+		DROP TRIGGER IF EXISTS messages_count_delete;
+		DROP TRIGGER IF EXISTS messages_count_update;
+		DROP TABLE IF EXISTS entity_sizes;
+		DROP TABLE IF EXISTS entity_counts;
+		DROP INDEX IF EXISTS messages_session;
+		DROP INDEX IF EXISTS messages_seq;
+		DROP INDEX IF EXISTS messages_order;
+		DROP INDEX IF EXISTS messages_by_session;
+		DROP INDEX IF EXISTS messages_expiry;
+		DROP INDEX IF EXISTS messages_locked;
+		DROP INDEX IF EXISTS sessions_locked;
+		DROP INDEX IF EXISTS duplicates_seen;
+		DROP INDEX IF EXISTS activity_log_time;
+	`
+	if _, err := s.wconn.conn.ExecContext(ctx, dropLegacy); err != nil {
+		return fmt.Errorf("store: dropping legacy objects: %w", err)
 	}
 	return nil
 }
 
-func openDB(path string, conns int) (*sql.DB, error) {
+func escapeURIPath(path string) string {
+	return strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
+}
+
+func openMemoryDB() (*sql.DB, error) {
 	q := url.Values{}
-	for _, p := range pragmas {
+	for _, p := range []string{
+		"foreign_keys(ON)",
+		"temp_store(MEMORY)",
+		"cache_size(-65536)",
+	} {
 		q.Add("_pragma", p)
 	}
-	// Write transactions take the write lock up front, so two of them can
-	// never deadlock upgrading from a read lock.
-	q.Set("_txlock", "immediate")
-	// The path is part of a file: URI, so characters with a meaning in
-	// URIs must be escaped.
-	escaped := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
-	dsn := "file:" + escaped + "?" + q.Encode()
-	if path == ":memory:" {
-		dsn = "file::memory:?" + q.Encode()
+	return openSQLite("file::memory:?"+q.Encode(), Memory, 1)
+}
+
+func openWriteDB(path string) (*sql.DB, error) {
+	q := url.Values{}
+	for _, p := range []string{
+		"page_size(8192)",
+		"journal_mode(WAL)",
+		"synchronous(NORMAL)",
+		"busy_timeout(10000)",
+		"foreign_keys(ON)",
+		"temp_store(MEMORY)",
+		"cache_size(-65536)",
+		"mmap_size(268435456)",
+		"wal_autocheckpoint(4000)",
+		"journal_size_limit(67108864)",
+	} {
+		q.Add("_pragma", p)
 	}
+	q.Set("_txlock", "immediate")
+	return openSQLite("file:"+escapeURIPath(path)+"?"+q.Encode(), path, 1)
+}
+
+func openReadDB(path string, conns int) (*sql.DB, error) {
+	q := url.Values{}
+	for _, p := range []string{
+		"query_only(ON)",
+		"busy_timeout(10000)",
+		"temp_store(MEMORY)",
+		"cache_size(-16384)",
+		"mmap_size(268435456)",
+	} {
+		q.Add("_pragma", p)
+	}
+	q.Set("_txlock", "deferred")
+	return openSQLite("file:"+escapeURIPath(path)+"?"+q.Encode(), path, conns)
+}
+
+func openSQLite(dsn, path string, conns int) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
@@ -154,7 +317,7 @@ func openDB(path string, conns int) (*sql.DB, error) {
 	db.SetMaxOpenConns(conns)
 	db.SetMaxIdleConns(conns)
 	// Connections must never be closed: an in-memory database disappears
-	// with its last connection.
+	// with its last connection, and persistent connHandles own them.
 	db.SetConnMaxLifetime(0)
 	db.SetConnMaxIdleTime(0)
 	if err := db.Ping(); err != nil {
@@ -164,14 +327,44 @@ func openDB(path string, conns int) (*sql.DB, error) {
 	return db, nil
 }
 
-// Close closes the database.
+// Close closes the database after waiting for in-flight reads and writes.
 func (s *Store) Close() error {
 	s.qmu.Lock()
+	if s.closed {
+		s.qmu.Unlock()
+		return nil
+	}
 	s.closed = true
 	s.qmu.Unlock()
-	s.leaders.Wait()
-	err := s.write.Close()
-	if s.read != s.write {
+
+	// Wait for any active leader/drainer to finish queued writes.
+	close(s.closeCh)
+	s.drainWG.Wait()
+
+	// Prevent new readers and wait for active readers to finish.
+	s.readersMu.Lock()
+	s.readClosed = true
+	s.readersMu.Unlock()
+	s.readers.Wait()
+
+	// Wait for any solo leader currently executing under repMu.
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+
+	var err error
+	if s.wconn != nil {
+		err = errors.Join(err, s.wconn.close())
+	}
+	if s.rpool != nil {
+		close(s.rpool)
+		for h := range s.rpool {
+			err = errors.Join(err, h.close())
+		}
+	}
+	if s.write != nil {
+		err = errors.Join(err, s.write.Close())
+	}
+	if s.read != nil && s.read != s.write {
 		err = errors.Join(err, s.read.Close())
 	}
 	return err
@@ -191,7 +384,7 @@ func WithSolo(ctx context.Context) context.Context {
 
 func solo(ctx context.Context) bool { return ctx.Value(soloKey{}) != nil }
 
-// writeReq is a write waiting for the writer goroutine.
+// writeReq is a write waiting for the active leader.
 type writeReq struct {
 	ctx  context.Context
 	fn   func(*Tx) error
@@ -200,52 +393,89 @@ type writeReq struct {
 	enq time.Time
 }
 
-// ErrClosed reports a write to a closed store.
-var ErrClosed = errors.New("store: closed")
-
 // Writes returns how many times Write was called.
 func (s *Store) Writes() int64 { return s.writes.Load() }
 
 // Write runs fn in a write transaction, committing if fn returns nil.
 //
 // Writes that arrive while another is being committed are grouped: the
-// caller that finds no writer running becomes the leader and commits the
-// queue in one transaction per group, each write inside a savepoint that a
-// failure rolls back alone. A write returns after its group has committed
-// (and replicated), so callers see the same guarantees as with one
-// transaction each, and a lone write pays nothing for the grouping.
+// caller that finds no writer running runs immediately (with zero queueing
+// overhead when uncontended), and any writes that arrive meanwhile are
+// committed together in one transaction per group, each write inside a
+// savepoint that a failure rolls back alone.
 func (s *Store) Write(ctx context.Context, fn func(*Tx) error) error {
 	s.writes.Add(1)
-	req := &writeReq{ctx: ctx, fn: fn, done: make(chan error, 1)}
-	if telemetry.Enabled() {
-		req.enq = time.Now()
-	}
 	s.qmu.Lock()
 	if s.closed {
 		s.qmu.Unlock()
 		return ErrClosed
 	}
-	s.queue = append(s.queue, req)
-	if s.leading {
+	if !s.leading {
+		// Uncontended fast path: become leader directly without allocating
+		// writeReq, channel, or group slices.
+		s.leading = true
 		s.qmu.Unlock()
-		return <-req.done
-	}
-	s.leading = true
-	s.leaders.Add(1)
-	// Lead until this write is done, then leave the rest of the queue to
-	// another goroutine so that this caller returns.
-	for {
-		group := s.takeGroupLocked()
-		s.qmu.Unlock()
-		s.commitGroup(group)
+		err := s.commitSolo(ctx, fn)
 		s.qmu.Lock()
-		if slices.Contains(group, req) {
-			return s.handOff(req)
+		if len(s.queue) == 0 {
+			s.leading = false
+			s.qmu.Unlock()
+			return err
+		}
+		// Hand off remaining queued writes to the persistent drainer goroutine.
+		s.qmu.Unlock()
+		select {
+		case s.drainCh <- struct{}{}:
+		default:
+		}
+		return err
+	}
+
+	req := writeReqPool.Get().(*writeReq)
+	req.ctx = ctx
+	req.fn = fn
+	if telemetry.Enabled() {
+		req.enq = time.Now()
+	} else {
+		req.enq = time.Time{}
+	}
+	s.queue = append(s.queue, req)
+	s.qmu.Unlock()
+
+	err := <-req.done
+	req.ctx = nil
+	req.fn = nil
+	writeReqPool.Put(req)
+	return err
+}
+
+func (s *Store) drainLoop() {
+	defer s.drainWG.Done()
+	for {
+		select {
+		case <-s.drainCh:
+			s.drainQueue()
+		case <-s.closeCh:
+			s.drainQueue()
+			return
 		}
 	}
 }
 
-// takeGroupLocked removes up to maxGroup writes from the queue.
+func (s *Store) drainQueue() {
+	s.qmu.Lock()
+	for len(s.queue) > 0 {
+		group := s.takeGroupLocked()
+		s.qmu.Unlock()
+		s.commitGroup(group)
+		s.qmu.Lock()
+	}
+	s.leading = false
+	s.qmu.Unlock()
+}
+
+// takeGroupLocked removes up to maxGroup writes from the queue into a reusable
+// slice, clearing consumed slots to avoid retaining references.
 func (s *Store) takeGroupLocked() []*writeReq {
 	n := 0
 	for n < len(s.queue) && n < maxGroup {
@@ -257,35 +487,119 @@ func (s *Store) takeGroupLocked() []*writeReq {
 		}
 		n++
 	}
-	group := append([]*writeReq(nil), s.queue[:n]...)
-	s.queue = s.queue[n:]
-	return group
+	s.groupBuf = append(s.groupBuf[:0], s.queue[:n]...)
+	rem := len(s.queue) - n
+	if rem == 0 {
+		clear(s.queue)
+		s.queue = s.queue[:0]
+	} else {
+		copy(s.queue, s.queue[n:])
+		clear(s.queue[rem:])
+		s.queue = s.queue[:rem]
+	}
+	return s.groupBuf
 }
 
-// handOff ends the leadership of the caller, whose write is done. The queue
-// lock is held. If writes are waiting, a new goroutine leads on.
-func (s *Store) handOff(req *writeReq) error {
-	err := <-req.done
-	if len(s.queue) == 0 {
-		s.leading = false
-		s.qmu.Unlock()
-		s.leaders.Done()
+// commitSolo executes a single uncontended write without savepoints or queue slices.
+func (s *Store) commitSolo(ctx context.Context, fn func(*Tx) error) error {
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.qmu.Unlock()
-	go func() {
-		defer s.leaders.Done()
-		s.qmu.Lock()
-		for len(s.queue) > 0 {
-			group := s.takeGroupLocked()
-			s.qmu.Unlock()
-			s.commitGroup(group)
-			s.qmu.Lock()
+	s.hookMu.RLock()
+	gate, repl := s.gate, s.repl
+	s.hookMu.RUnlock()
+	if gate != nil {
+		if err := gate(); err != nil {
+			return err
 		}
-		s.leading = false
-		s.qmu.Unlock()
-	}()
-	return err
+	}
+
+	telOn := telemetry.Enabled()
+	var stats commitStats
+	if telOn {
+		stats = startSoloCommit(ctx)
+	}
+
+	if _, err := s.wconn.execID(stmtBeginImmediate); err != nil {
+		err = fmt.Errorf("store: begin: %w", err)
+		if telOn {
+			stats.finishSolo(err)
+		}
+		return err
+	}
+
+	var stmts []Stmt
+	s.soloDelta.reset()
+	t := &s.soloTx
+	*t = Tx{s: s, h: s.wconn, inTx: true, delta: &s.soloDelta}
+	if repl != nil {
+		t.rec = &stmts
+	}
+
+	var fnStart time.Time
+	if telOn {
+		fnStart = time.Now()
+	}
+	err := s.callWrite(fn, t)
+	if telOn {
+		stats.fn = time.Since(fnStart)
+		stats.stmts = t.stmtCount
+	}
+	after := t.after
+	t.after = nil
+	t.rec = nil
+	if err != nil {
+		s.wconn.execID(stmtRollback)
+		if telOn {
+			stats.finishSolo(err)
+		}
+		return err
+	}
+
+	// Flush coalesced sequence allocations before committing.
+	seqStmts, err := s.soloDelta.flushSeqs(s.wconn, repl != nil)
+	if err != nil {
+		s.wconn.execID(stmtRollback)
+		if telOn {
+			stats.finishSolo(err)
+		}
+		return err
+	}
+	if repl != nil && len(seqStmts) > 0 {
+		stmts = append(stmts, seqStmts...)
+	}
+
+	var commitStart time.Time
+	if telOn {
+		commitStart = time.Now()
+	}
+	if _, err := s.wconn.execID(stmtCommit); err != nil {
+		s.wconn.execID(stmtRollback)
+		err = fmt.Errorf("store: commit: %w", err)
+		if telOn {
+			stats.commit = time.Since(commitStart)
+			stats.finishSolo(err)
+		}
+		return err
+	}
+	if telOn {
+		stats.commit = time.Since(commitStart)
+	}
+
+	s.soloDelta.commit(&s.cache)
+	if telOn {
+		stats.finishSolo(nil)
+	}
+	for _, afterFn := range after {
+		afterFn()
+	}
+	if repl == nil || len(stmts) == 0 {
+		return nil
+	}
+	return repl(bgCtx, stmts)
 }
 
 func (s *Store) commitGroup(group []*writeReq) {
@@ -295,8 +609,14 @@ func (s *Store) commitGroup(group []*writeReq) {
 	gate, repl := s.gate, s.repl
 	s.hookMu.RUnlock()
 
-	results := make([]error, len(group))
-	var live []int // indexes of the writes that run
+	if cap(s.resultsBuf) < len(group) {
+		s.resultsBuf = make([]error, len(group))
+	} else {
+		s.resultsBuf = s.resultsBuf[:len(group)]
+		clear(s.resultsBuf)
+	}
+	results := s.resultsBuf
+	s.liveBuf = s.liveBuf[:0]
 	for i, req := range group {
 		switch {
 		case req.ctx.Err() != nil:
@@ -306,99 +626,137 @@ func (s *Store) commitGroup(group []*writeReq) {
 				results[i] = err
 				continue
 			}
-			live = append(live, i)
+			s.liveBuf = append(s.liveBuf, i)
 		default:
-			live = append(live, i)
+			s.liveBuf = append(s.liveBuf, i)
 		}
 	}
+	live := s.liveBuf
 	defer func() {
 		for i, req := range group {
 			req.done <- results[i]
 		}
+		clear(group)
 	}()
 	if len(live) == 0 {
 		return
 	}
+
+	telOn := telemetry.Enabled()
 	var stats commitStats
-	if telemetry.Enabled() {
+	if telOn {
 		stats = startCommit(group, live)
 		defer func() { stats.finish(results, live) }()
 	}
-	tx, err := s.write.BeginTx(context.Background(), nil)
-	if err != nil {
+
+	if _, err := s.wconn.execID(stmtBeginImmediate); err != nil {
 		for _, i := range live {
 			results[i] = fmt.Errorf("store: begin: %w", err)
 		}
 		return
 	}
+
 	var all []Stmt
-	var ran, okTx []*Tx
-	var okIdx []int
-	bound := map[string]*sql.Stmt{}
+	var afters []func()
+	s.groupDelta.reset()
+	s.okIdxBuf = s.okIdxBuf[:0]
+	useSavepoint := len(live) > 1
+	totalStmts := 0
+
 	for _, i := range live {
-		t := &Tx{tx: tx, s: s, db: s.write, bound: bound}
+		s.txDeltaBuf.reset()
+		t := &s.groupTx
+		*t = Tx{s: s, h: s.wconn, inTx: true, delta: &s.txDeltaBuf, group: &s.groupDelta}
 		var stmts []Stmt
 		if repl != nil {
 			t.rec = &stmts
 		}
-		if len(live) > 1 {
-			if _, err := t.execRaw("SAVEPOINT w"); err != nil {
+		if useSavepoint {
+			if _, err := s.wconn.execID(stmtSavepoint); err != nil {
 				results[i] = fmt.Errorf("store: savepoint: %w", err)
 				continue
 			}
 		}
-		fnStart := time.Now()
+		var fnStart time.Time
+		if telOn {
+			fnStart = time.Now()
+		}
 		err := s.callWrite(group[i].fn, t)
-		stats.fn += time.Since(fnStart)
-		if len(live) > 1 {
+		if telOn {
+			stats.fn += time.Since(fnStart)
+		}
+		totalStmts += t.stmtCount
+		if useSavepoint {
 			if err != nil {
-				if _, rerr := t.execRaw("ROLLBACK TO w"); rerr != nil {
+				if _, rerr := s.wconn.execID(stmtRollbackTo); rerr != nil {
 					err = errors.Join(err, rerr)
 				}
 			}
-			if _, rerr := t.execRaw("RELEASE w"); rerr != nil && err == nil {
+			if _, rerr := s.wconn.execID(stmtRelease); rerr != nil && err == nil {
 				err = rerr
 			}
 		}
 		if err != nil {
 			results[i] = err
-			ran = append(ran, t)
 			continue
 		}
-		okIdx = append(okIdx, i)
-		okTx = append(okTx, t)
-		ran = append(ran, t)
-		all = append(all, stmts...)
+		s.txDeltaBuf.mergeInto(&s.groupDelta)
+		s.okIdxBuf = append(s.okIdxBuf, i)
+		if len(t.after) > 0 {
+			afters = append(afters, t.after...)
+		}
+		if repl != nil && len(stmts) > 0 {
+			all = append(all, stmts...)
+		}
 	}
+
+	okIdx := s.okIdxBuf
 	if len(okIdx) == 0 {
-		tx.Rollback()
-		s.cacheAll(ran)
+		s.wconn.execID(stmtRollback)
 		return
 	}
-	stats.stmts = 0
-	for _, t := range ran {
-		stats.stmts += t.stmtCount
-	}
-	commitStart := time.Now()
-	err = tx.Commit()
-	stats.commit = time.Since(commitStart)
+
+	seqStmts, err := s.groupDelta.flushSeqs(s.wconn, repl != nil)
 	if err != nil {
+		s.wconn.execID(stmtRollback)
+		for _, i := range okIdx {
+			results[i] = fmt.Errorf("store: flush sequences: %w", err)
+		}
+		return
+	}
+	if repl != nil && len(seqStmts) > 0 {
+		all = append(all, seqStmts...)
+	}
+
+	if telOn {
+		stats.stmts = totalStmts
+	}
+	var commitStart time.Time
+	if telOn {
+		commitStart = time.Now()
+	}
+	if _, err := s.wconn.execID(stmtCommit); err != nil {
+		s.wconn.execID(stmtRollback)
+		if telOn {
+			stats.commit = time.Since(commitStart)
+		}
 		for _, i := range okIdx {
 			results[i] = fmt.Errorf("store: commit: %w", err)
 		}
-		s.cacheAll(ran)
 		return
 	}
-	s.cacheAll(ran)
-	for _, t := range okTx {
-		for _, fn := range t.after {
-			fn()
-		}
+	if telOn {
+		stats.commit = time.Since(commitStart)
+	}
+
+	s.groupDelta.commit(&s.cache)
+	for _, fn := range afters {
+		fn()
 	}
 	if repl == nil || len(all) == 0 {
 		return
 	}
-	if err := repl(context.Background(), all); err != nil {
+	if err := repl(bgCtx, all); err != nil {
 		for _, i := range okIdx {
 			results[i] = err
 		}
@@ -416,56 +774,179 @@ func (s *Store) callWrite(fn func(*Tx) error, t *Tx) (err error) {
 	return fn(t)
 }
 
-func (s *Store) cacheAll(txs []*Tx) {
-	for _, t := range txs {
-		t.cacheMisses()
+// acquireRead checks out a persistent read connection handle. On :memory:, it
+// locks repMu and returns wconn. The caller must call releaseRead.
+func (s *Store) acquireRead(ctx context.Context) (*connHandle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.readersMu.RLock()
+	if s.readClosed {
+		s.readersMu.RUnlock()
+		return nil, ErrClosed
+	}
+	s.readers.Add(1)
+	s.readersMu.RUnlock()
+
+	if s.inMemory {
+		s.repMu.Lock()
+		return s.wconn, nil
+	}
+	// Fast non-blocking checkout.
+	select {
+	case h := <-s.rpool:
+		return h, nil
+	default:
+	}
+	select {
+	case h := <-s.rpool:
+		return h, nil
+	case <-ctx.Done():
+		s.readers.Done()
+		return nil, ctx.Err()
 	}
 }
 
-// Read runs fn in a read-only transaction.
-func (s *Store) Read(ctx context.Context, fn func(*Tx) error) error {
-	return s.run(ctx, s.read, true, fn)
+func (s *Store) releaseRead(h *connHandle) {
+	if s.inMemory {
+		s.repMu.Unlock()
+	} else {
+		s.rpool <- h
+	}
+	s.readers.Done()
 }
 
-func (s *Store) run(ctx context.Context, db *sql.DB, readOnly bool, fn func(*Tx) error) error {
-	opts := &sql.TxOptions{ReadOnly: readOnly && db != s.write}
-	tx, err := db.BeginTx(ctx, opts)
+// readOne runs fn on a pooled read connection WITHOUT opening a SQLite
+// transaction (single-statement snapshot isolation, zero BEGIN/COMMIT overhead).
+func (s *Store) readOne(ctx context.Context, fn func(*connHandle) error) error {
+	h, err := s.acquireRead(ctx)
 	if err != nil {
-		return fmt.Errorf("store: begin: %w", err)
-	}
-	t := &Tx{tx: tx, s: s, db: db, bound: map[string]*sql.Stmt{}}
-	if err := fn(t); err != nil {
-		tx.Rollback()
-		t.cacheMisses()
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: commit: %w", err)
+	defer s.releaseRead(h)
+	return fn(h)
+}
+
+// Read runs fn in a read-only transaction. The SQLite connection and DEFERRED
+// read transaction are acquired lazily on the first SQL statement, so pure
+// in-memory reads (CountMessages, EntitySize, cached MessageHeaderByLock) pay
+// zero connection or transaction overhead.
+func (s *Store) Read(ctx context.Context, fn func(*Tx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	t.cacheMisses()
-	for _, fn := range t.after {
-		fn()
+	s.readersMu.RLock()
+	if s.readClosed {
+		s.readersMu.RUnlock()
+		return ErrClosed
+	}
+	s.readers.Add(1)
+	s.readersMu.RUnlock()
+	defer s.readers.Done()
+
+	t := readTxPool.Get().(*Tx)
+	t.s = s
+	t.readCtx = ctx
+	err := fn(t)
+	h := t.h
+	inTx := t.inTx
+	after := t.after
+	t.s = nil
+	t.h = nil
+	t.readCtx = nil
+	t.inTx = false
+	t.after = nil
+	readTxPool.Put(t)
+
+	if h != nil {
+		if inTx {
+			if err != nil {
+				h.execID(stmtRollback)
+			} else if _, cerr := h.execID(stmtCommit); cerr != nil {
+				h.execID(stmtRollback)
+				err = fmt.Errorf("store: commit: %w", cerr)
+			}
+		}
+		if s.inMemory {
+			s.repMu.Unlock()
+		} else {
+			s.rpool <- h
+		}
+	}
+	if err != nil {
+		return err
+	}
+	for _, afterFn := range after {
+		afterFn()
 	}
 	return nil
 }
 
 // Tx is a database transaction.
 type Tx struct {
-	tx *sql.Tx
-	s  *Store
-	db *sql.DB
+	s        *Store
+	h        *connHandle
+	readOnly bool
+	readCtx  context.Context
+	inTx     bool
+
 	// rec, when not nil, collects the statements that change the database,
 	// for replication.
 	rec *[]Stmt
-	// bound caches the statements bound to the transaction, which every Tx
-	// of a group shares: binding a prepared statement allocates.
-	bound map[string]*sql.Stmt
-	// misses are the queries run without a cached statement.
-	misses []string
 	// stmtCount is the number of statements that changed the database.
 	stmtCount int
 	// after are run once the transaction has committed.
 	after []func()
+
+	// delta holds this Tx's uncommitted cache changes (nil on read-only Txs);
+	// group (non-nil in commitGroup) holds earlier accepted Txs' changes in
+	// the same SQLite tx.
+	delta *txDelta
+	group *txDelta
+}
+
+// ensureConn lazily acquires a read connection and starts a DEFERRED read
+// transaction for read-only Txs. Write Txs always have h and inTx set up front.
+func (t *Tx) ensureConn() (*connHandle, error) {
+	if t.h != nil {
+		return t.h, nil
+	}
+	if t.readCtx != nil {
+		if err := t.readCtx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if t.s.inMemory {
+		t.s.repMu.Lock()
+		t.h = t.s.wconn
+	} else {
+		select {
+		case h := <-t.s.rpool:
+			t.h = h
+		default:
+			ctx := t.readCtx
+			if ctx == nil {
+				ctx = bgCtx
+			}
+			select {
+			case h := <-t.s.rpool:
+				t.h = h
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	if _, err := t.h.execID(stmtBeginDeferred); err != nil {
+		if t.s.inMemory {
+			t.s.repMu.Unlock()
+		} else {
+			t.s.rpool <- t.h
+		}
+		t.h = nil
+		return nil, fmt.Errorf("store: begin: %w", err)
+	}
+	t.inTx = true
+	return t.h, nil
 }
 
 // AfterCommit schedules fn to run after the transaction commits. It does
@@ -477,93 +958,82 @@ func (t *Tx) AfterCommit(fn func()) { t.after = append(t.after, fn) }
 // ones already scheduled.
 func (t *Tx) AfterCommitFirst(fn func()) { t.after = append([]func(){fn}, t.after...) }
 
-// exec runs a statement that changes the database, and records it when the
-// store replicates.
-func (t *Tx) exec(query string, args ...any) (sql.Result, error) {
-	res, err := t.execRaw(query, args...)
+func (t *Tx) execID(id stmtID, args ...any) (sql.Result, error) {
+	h, err := t.ensureConn()
+	if err != nil {
+		return nil, err
+	}
+	res, err := h.execID(id, args...)
 	if err == nil {
 		t.stmtCount++
-	}
-	if err == nil && t.rec != nil {
-		*t.rec = append(*t.rec, Stmt{Query: query, Args: args})
+		if t.rec != nil {
+			*t.rec = append(*t.rec, Stmt{Query: stmtSQL[id], Args: args})
+		}
 	}
 	return res, err
 }
 
-type stmtKey struct {
-	db    *sql.DB
-	query string
+func (t *Tx) queryID(id stmtID, args ...any) (*sql.Rows, error) {
+	h, err := t.ensureConn()
+	if err != nil {
+		return nil, err
+	}
+	return h.queryID(id, args...)
 }
 
-// maxCachedStmts bounds the statement cache; queries built with a varying
-// number of placeholders would otherwise fill it.
-const maxCachedStmts = 512
-
-// stmt returns the prepared form of query bound to the transaction, or nil
-// when it cannot be prepared or the cache is full.
-func (t *Tx) stmt(query string) *sql.Stmt {
-	if st, ok := t.bound[query]; ok {
-		return st
+func (t *Tx) queryRowID(id stmtID, args ...any) (*sql.Row, error) {
+	h, err := t.ensureConn()
+	if err != nil {
+		return nil, err
 	}
-	key := stmtKey{t.db, query}
-	if v, ok := t.s.stmts.Load(key); ok {
-		st := t.tx.Stmt(v.(*sql.Stmt))
-		if t.bound != nil {
-			t.bound[query] = st
-		}
-		return st
-	}
-	if t.s.stmtSize.Load() >= maxCachedStmts {
-		return nil
-	}
-	// Preparing needs a connection, and a one-connection pool has none
-	// while the transaction holds it: prepare once the transaction ends.
-	if !slices.Contains(t.misses, query) {
-		t.misses = append(t.misses, query)
-	}
-	return nil
+	return h.queryRowID(id, args...)
 }
 
-// cacheMisses prepares the statements the transaction ran uncached, so the
-// next one finds them.
-func (t *Tx) cacheMisses() {
-	for _, query := range t.misses {
-		if t.s.stmtSize.Load() >= maxCachedStmts {
-			return
+// execDyn executes a dynamic SQL write statement (optionally cached in h.dyn).
+func (t *Tx) execDyn(cacheable bool, query string, args ...any) (sql.Result, error) {
+	h, err := t.ensureConn()
+	if err != nil {
+		return nil, err
+	}
+	var res sql.Result
+	if cacheable {
+		st, serr := h.dynStmt(query)
+		if serr != nil {
+			return nil, serr
 		}
-		prepared, err := t.db.Prepare(query)
+		res, err = st.Exec(args...)
+	} else {
+		if err := h.ensureOpen(); err != nil {
+			return nil, err
+		}
+		res, err = h.conn.ExecContext(bgCtx, query, args...)
+	}
+	if err == nil {
+		t.stmtCount++
+		if t.rec != nil {
+			*t.rec = append(*t.rec, Stmt{Query: query, Args: args})
+		}
+	}
+	return res, err
+}
+
+// queryDyn executes a dynamic SQL query (optionally cached in h.dyn).
+func (t *Tx) queryDyn(cacheable bool, query string, args ...any) (*sql.Rows, error) {
+	h, err := t.ensureConn()
+	if err != nil {
+		return nil, err
+	}
+	if cacheable {
+		st, err := h.dynStmt(query)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		if _, loaded := t.s.stmts.LoadOrStore(stmtKey{t.db, query}, prepared); loaded {
-			prepared.Close()
-			continue
-		}
-		t.s.stmtSize.Add(1)
-	}
-}
-
-func (t *Tx) execRaw(query string, args ...any) (sql.Result, error) {
-	if st := t.stmt(query); st != nil {
-		return st.Exec(args...)
-	}
-	return t.tx.Exec(query, args...)
-}
-
-func (t *Tx) query(query string, args ...any) (*sql.Rows, error) {
-	if st := t.stmt(query); st != nil {
-		// The statement bound to the transaction is released with the
-		// rows by the transaction; closing it here would close them.
 		return st.Query(args...)
 	}
-	return t.tx.Query(query, args...)
-}
-
-func (t *Tx) queryRow(query string, args ...any) *sql.Row {
-	if st := t.stmt(query); st != nil {
-		return st.QueryRow(args...)
+	if err := h.ensureOpen(); err != nil {
+		return nil, err
 	}
-	return t.tx.QueryRow(query, args...)
+	return h.conn.QueryContext(bgCtx, query, args...)
 }
 
 func placeholders(n int) string {

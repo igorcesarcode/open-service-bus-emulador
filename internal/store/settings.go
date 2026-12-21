@@ -7,8 +7,12 @@ import (
 
 // Setting returns the value saved under key, or "" when there is none.
 func (t *Tx) Setting(key string) (string, error) {
+	row, err := t.queryRowID(stmtSelectSetting, key)
+	if err != nil {
+		return "", err
+	}
 	var v string
-	err := t.queryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	err = row.Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -18,9 +22,9 @@ func (t *Tx) Setting(key string) (string, error) {
 // SetSetting saves value under key; an empty value removes the key.
 func (t *Tx) SetSetting(key, value string) error {
 	if value == "" {
-		_, err := t.exec(`DELETE FROM settings WHERE key = ?`, key)
+		_, err := t.execID(stmtDeleteSetting, key)
 		return err
 	}
-	_, err := t.exec(`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`, key, value)
+	_, err := t.execID(stmtSetSetting, key, value)
 	return err
 }

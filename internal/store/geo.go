@@ -8,7 +8,7 @@ type GeoAlias struct {
 
 // GeoAliases returns the Geo-DR aliases.
 func (t *Tx) GeoAliases() ([]GeoAlias, error) {
-	rows, err := t.query(`SELECT alias, primary_ns, secondary_ns, paired FROM geodr_aliases ORDER BY alias`)
+	rows, err := t.queryID(stmtSelectGeoAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -32,13 +32,12 @@ func (t *Tx) SaveGeoAlias(a GeoAlias) error {
 	if a.Paired {
 		paired = 1
 	}
-	_, err := t.exec(`INSERT OR REPLACE INTO geodr_aliases (alias, primary_ns, secondary_ns, paired) VALUES (?, ?, ?, ?)`,
-		a.Alias, a.Primary, a.Secondary, paired)
+	_, err := t.execID(stmtSaveGeoAlias, a.Alias, a.Primary, a.Secondary, paired)
 	return err
 }
 
 // DeleteGeoAlias removes an alias.
 func (t *Tx) DeleteGeoAlias(alias string) error {
-	_, err := t.exec(`DELETE FROM geodr_aliases WHERE alias = ?`, alias)
+	_, err := t.execID(stmtDeleteGeoAlias, alias)
 	return err
 }

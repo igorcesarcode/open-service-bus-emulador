@@ -13,24 +13,76 @@ type Metric struct {
 // AddMetric adds m.Value to the stored value of the bucket, so that two
 // flushes within the same minute, such as around a restart, add up.
 func (t *Tx) AddMetric(m Metric) error {
-	_, err := t.exec(`INSERT INTO metrics (entity, minute, name, value) VALUES (?, ?, ?, ?)
-		ON CONFLICT (entity, minute, name) DO UPDATE SET value = value + excluded.value`,
-		m.Entity, m.Minute, m.Name, m.Value)
+	_, err := t.execID(stmtAddMetric, m.Entity, m.Minute, m.Name, m.Value)
 	return err
+}
+
+// AddMetrics adds a batch of counter metric buckets using chunked multi-row
+// UPSERT statements (64 / 16 / 4 / 1).
+func (t *Tx) AddMetrics(ms []Metric) error {
+	return t.batchMetrics(ms, stmtAddMetric, stmtAddMetrics4, stmtAddMetrics16, stmtAddMetrics64)
 }
 
 // SetMetric stores m, replacing the bucket.
 func (t *Tx) SetMetric(m Metric) error {
-	_, err := t.exec(`INSERT OR REPLACE INTO metrics (entity, minute, name, value) VALUES (?, ?, ?, ?)`,
-		m.Entity, m.Minute, m.Name, m.Value)
+	_, err := t.execID(stmtSetMetric, m.Entity, m.Minute, m.Name, m.Value)
 	return err
+}
+
+// SetMetrics stores a batch of gauge metric buckets using chunked multi-row
+// INSERT OR REPLACE statements (64 / 16 / 4 / 1).
+func (t *Tx) SetMetrics(ms []Metric) error {
+	return t.batchMetrics(ms, stmtSetMetric, stmtSetMetrics4, stmtSetMetrics16, stmtSetMetrics64)
+}
+
+func (t *Tx) batchMetrics(ms []Metric, s1, s4, s16, s64 stmtID) error {
+	var args []any
+	rem := ms
+	for len(rem) > 0 {
+		var (
+			n   int
+			sid stmtID
+		)
+		switch {
+		case len(rem) >= 64:
+			n, sid = 64, s64
+		case len(rem) >= 16:
+			n, sid = 16, s16
+		case len(rem) >= 4:
+			n, sid = 4, s4
+		default:
+			m := rem[0]
+			if _, err := t.execID(s1, m.Entity, m.Minute, m.Name, m.Value); err != nil {
+				return err
+			}
+			rem = rem[1:]
+			continue
+		}
+		need := n * 4
+		if cap(args) < need {
+			args = make([]any, 0, need)
+		} else {
+			args = args[:0]
+		}
+		for _, m := range rem[:n] {
+			args = append(args, m.Entity, m.Minute, m.Name, m.Value)
+		}
+		execArgs := args
+		if t.rec != nil {
+			execArgs = append([]any(nil), args...)
+		}
+		if _, err := t.execID(sid, execArgs...); err != nil {
+			return err
+		}
+		rem = rem[n:]
+	}
+	return nil
 }
 
 // Metrics returns the buckets of entity in the minutes from..to, inclusive,
 // ordered by minute.
 func (t *Tx) Metrics(entity string, from, to int64) ([]Metric, error) {
-	rows, err := t.query(`SELECT entity, minute, name, value FROM metrics
-		WHERE entity = +? AND minute >= ? AND minute <= ? ORDER BY minute`, entity, from, to)
+	rows, err := t.queryID(stmtSelectMetrics, entity, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +100,7 @@ func (t *Tx) Metrics(entity string, from, to int64) ([]Metric, error) {
 
 // PruneMetrics deletes the buckets of minutes before minute.
 func (t *Tx) PruneMetrics(minute int64) error {
-	_, err := t.exec(`DELETE FROM metrics WHERE minute < ?`, minute)
+	_, err := t.execID(stmtPruneMetrics, minute)
 	return err
 }
 
@@ -65,8 +117,7 @@ type ActivityEntry struct {
 
 // InsertActivityEntry appends a row to the activity log.
 func (t *Tx) InsertActivityEntry(a *ActivityEntry) error {
-	res, err := t.exec(`INSERT INTO activity_log (time, actor, operation, entity, status, detail)
-		VALUES (?, ?, ?, ?, ?, ?)`, a.Time, a.Actor, a.Operation, a.Entity, a.Status, a.Detail)
+	res, err := t.execID(stmtInsertActivity, a.Time, a.Actor, a.Operation, a.Entity, a.Status, a.Detail)
 	if err != nil {
 		return err
 	}
@@ -117,8 +168,10 @@ func (t *Tx) ActivityEntries(q ActivityQuery) ([]ActivityEntry, error) {
 		limit = 100
 	}
 	args = append(args, limit)
-	rows, err := t.query(`SELECT id, time, actor, operation, entity, status, detail FROM activity_log
-		WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC LIMIT ?`, args...)
+	// ORDER BY time DESC, id DESC uses activity_log_time_id instead of a full
+	// table scan; dynamic filter combinations are not cached in h.dyn.
+	rows, err := t.queryDyn(false, `SELECT id, time, actor, operation, entity, status, detail FROM activity_log
+		WHERE `+strings.Join(where, " AND ")+` ORDER BY time DESC, id DESC LIMIT +?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +189,6 @@ func (t *Tx) ActivityEntries(q ActivityQuery) ([]ActivityEntry, error) {
 
 // PruneActivity deletes the rows older than before, in Unix milliseconds.
 func (t *Tx) PruneActivity(before int64) error {
-	_, err := t.exec(`DELETE FROM activity_log WHERE time < ?`, before)
+	_, err := t.execID(stmtPruneActivity, before)
 	return err
 }

@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -16,25 +15,41 @@ func isForeignKeyError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
 }
 
-// EntitySize returns the bytes stored for an entity, in every sub-queue.
+// EntitySize returns the bytes stored for an entity, in every sub-queue,
+// served in O(1) from the transactional in-memory stats cache.
 func (t *Tx) EntitySize(entityID int64) (int64, error) {
-	var n int64
-	err := t.queryRow(`SELECT size_bytes FROM entity_sizes WHERE entity_id = ?`, entityID).Scan(&n)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+	if err := t.ensureStatsLoaded(); err != nil {
+		return 0, err
 	}
-	return n, err
+	st, _ := t.entityStatFor(entityID)
+	return st.totalSize(), nil
+}
+
+// FastEntitySize returns the committed payload bytes stored for entityID
+// directly from the in-memory stats cache without opening a database tx.
+func (s *Store) FastEntitySize(entityID int64) (int64, error) {
+	if s.cache.statsDirty.Load() {
+		if err := s.readOne(bgCtx, func(h *connHandle) error {
+			return s.cache.reloadStatsFromConn(h)
+		}); err != nil {
+			return 0, err
+		}
+	}
+	s.cache.mu.RLock()
+	es := s.cache.stats[entityID]
+	var n int64
+	if es != nil {
+		n = es.totalSize()
+	}
+	s.cache.mu.RUnlock()
+	return n, nil
 }
 
 // RecordMessageID records a message id for duplicate detection. It
 // reports whether the id was recorded after since, making the message a
 // duplicate; duplicates leave the original record unchanged.
 func (t *Tx) RecordMessageID(entityID int64, messageID string, now, since int64) (bool, error) {
-	// One statement: the update of an id seen after since is skipped, and
-	// then no row changes.
-	res, err := t.exec(`INSERT INTO duplicates (entity_id, message_id, seen_at) VALUES (?, ?, ?)
-		ON CONFLICT (entity_id, message_id) DO UPDATE SET seen_at = excluded.seen_at
-		WHERE duplicates.seen_at <= ?`, entityID, messageID, now, since)
+	res, err := t.execID(stmtRecordMessageID, entityID, messageID, now, since)
 	if isForeignKeyError(err) {
 		return false, fmt.Errorf("%w: %d", ErrEntityGone, entityID)
 	}
@@ -50,14 +65,67 @@ func (t *Tx) RecordMessageID(entityID int64, messageID string, now, since int64)
 // repeat it until it returns less than limit, a batch per transaction, so
 // that the writer is not held for long.
 func (t *Tx) PurgeMessageIDs(entityID, until int64, limit int) (int, error) {
-	res, err := t.exec(`DELETE FROM duplicates WHERE entity_id = ? AND message_id IN (
-			SELECT message_id FROM duplicates WHERE entity_id = +? AND seen_at <= ?
-			ORDER BY seen_at, message_id LIMIT `+strconv.Itoa(limit)+`)`, entityID, entityID, until)
+	// Covering index duplicates_seen(entity_id, seen_at, message_id) yields
+	// the oldest message_ids with zero table lookups and no temp B-tree.
+	rows, err := t.queryID(stmtSelectPurgeDuplicates, entityID, until, limit)
 	if err != nil {
 		return 0, err
 	}
-	n, err := res.RowsAffected()
-	return int(n), err
+	var ids []string
+	for rows.Next() {
+		var mid string
+		if err := rows.Scan(&mid); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, mid)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var args []any
+	rem := ids
+	for len(rem) > 0 {
+		var (
+			n   int
+			sid stmtID
+		)
+		switch {
+		case len(rem) >= 64:
+			n, sid = 64, stmtDeleteDuplicates64
+		case len(rem) >= 16:
+			n, sid = 16, stmtDeleteDuplicates16
+		case len(rem) >= 4:
+			n, sid = 4, stmtDeleteDuplicates4
+		default:
+			if _, err := t.execID(stmtDeleteDuplicate, entityID, rem[0]); err != nil {
+				return 0, err
+			}
+			rem = rem[1:]
+			continue
+		}
+		if cap(args) < 1+n {
+			args = make([]any, 1+n)
+		} else {
+			args = args[:1+n]
+		}
+		args[0] = entityID
+		for i := range n {
+			args[1+i] = rem[i]
+		}
+		execArgs := args
+		if t.rec != nil {
+			execArgs = append([]any(nil), args...)
+		}
+		if _, err := t.execID(sid, execArgs...); err != nil {
+			return 0, err
+		}
+		rem = rem[n:]
+	}
+	return len(ids), nil
 }
 
 // EntityActivity holds when an entity was last used.
@@ -68,7 +136,7 @@ type EntityActivity struct {
 
 // Activity returns when each entity was last used.
 func (t *Tx) Activity() ([]EntityActivity, error) {
-	rows, err := t.query(`SELECT id, accessed_at FROM entities`)
+	rows, err := t.queryID(stmtSelectActivity)
 	if err != nil {
 		return nil, err
 	}
@@ -86,8 +154,12 @@ func (t *Tx) Activity() ([]EntityActivity, error) {
 
 // AccessedAt returns when an entity was last used.
 func (t *Tx) AccessedAt(entityID int64) (int64, error) {
+	row, err := t.queryRowID(stmtSelectAccessedAt, entityID)
+	if err != nil {
+		return 0, err
+	}
 	var at int64
-	err := t.queryRow(`SELECT accessed_at FROM entities WHERE id = ?`, entityID).Scan(&at)
+	err = row.Scan(&at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, fmt.Errorf("%w: %d", ErrEntityGone, entityID)
 	}
@@ -96,6 +168,6 @@ func (t *Tx) AccessedAt(entityID int64) (int64, error) {
 
 // TouchAll records activity on every entity.
 func (t *Tx) TouchAll(at int64) error {
-	_, err := t.exec(`UPDATE entities SET accessed_at = ?`, at)
+	_, err := t.execID(stmtTouchAll, at)
 	return err
 }
