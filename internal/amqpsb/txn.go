@@ -2,7 +2,6 @@ package amqpsb
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"sync"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/encoding"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/frames"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/message"
 )
 
 // DefaultTxnTimeout is how long a transaction may stay open, as in Service
@@ -32,14 +32,31 @@ const transferDestination = encoding.Symbol("com.microsoft:transfer-destination-
 // txnKey is where a connection keeps its transactions in amqp.ConnData.
 type txnKey struct{}
 
+// settledDelivery identifies an unsettled AMQP outgoing delivery whose
+// retirement is tied to a transaction commit.
+type settledDelivery struct {
+	session    *amqp.Session
+	deliveryID uint32
+}
+
+// rollbackLock is a broker lock acquired on behalf of a transactional
+// ReceiveAndDelete operation (such as receive-by-sequence-number) that must be
+// released if the transaction rolls back or fails to commit.
+type rollbackLock struct {
+	addr  broker.Address
+	token broker.LockToken
+}
+
 // txn is a transaction in progress: the operations wait here until the
 // coordinator commits them together.
 type txn struct {
 	id       []byte
 	deadline time.Time
 
-	mu  sync.Mutex
-	ops []broker.TxOp
+	mu            sync.Mutex
+	ops           []broker.TxOp
+	deliveries    []settledDelivery
+	rollbackLocks []rollbackLock
 	// scope is the entity the transaction is bound to, as in Service Bus:
 	// the entity it received from or, when it only sends, the one it sends
 	// to. A transaction cannot span entities except by sending via the one
@@ -76,9 +93,11 @@ func (h *Handler) txnTimeout() time.Duration {
 }
 
 func (t *txnTable) declare(timeout time.Duration) *txn {
-	id := make([]byte, 16)
-	rand.Read(id)
-	tx := &txn{id: id, deadline: time.Now().Add(timeout)}
+	u := message.NewUUID()
+	id := make([]byte, len(u))
+	copy(id, u[:])
+	now := time.Now()
+	tx := &txn{id: id, deadline: now.Add(timeout)}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.txns == nil {
@@ -86,7 +105,7 @@ func (t *txnTable) declare(timeout time.Duration) *txn {
 	}
 	// Forget the transactions nobody discharged.
 	for k, old := range t.txns {
-		if time.Now().After(old.deadline.Add(timeout)) {
+		if now.After(old.deadline.Add(timeout)) {
 			delete(t.txns, k)
 		}
 	}
@@ -138,22 +157,83 @@ func (c *coordinator) HandleMessage(ctx context.Context, d *amqp.Delivery) frame
 		if tx == nil {
 			return txnError(condTxnUnknownID, "the transaction is unknown or already discharged")
 		}
-		if b.Fail {
-			return &frames.Accepted{} // Rolled back: the operations are dropped.
-		}
-		if time.Now().After(tx.deadline) {
-			return txnError(condTxnTimeout, "the transaction was open for more than %v", c.h.txnTimeout())
-		}
 		tx.mu.Lock()
 		ops := tx.ops
+		deliveries := tx.deliveries
+		rollbackLocks := tx.rollbackLocks
 		tx.mu.Unlock()
+
+		if b.Fail {
+			c.h.releaseRollbackLocks(rollbackLocks)
+			// Rolled back: unsettled deliveries stay unsettled on their
+			// sessions so subsequent AMQP dispositions still succeed.
+			return acceptedState
+		}
+		if time.Now().After(tx.deadline) {
+			c.h.releaseRollbackLocks(rollbackLocks)
+			return txnError(condTxnTimeout, "the transaction was open for more than %v", c.h.txnTimeout())
+		}
 		if err := c.h.Broker.Commit(ctx, ops); err != nil {
+			c.h.releaseRollbackLocks(rollbackLocks)
 			c.h.logger().Debug("transaction rolled back", "err", err)
 			return txnError(condTxnRollback, "%s", err.Error())
 		}
-		return &frames.Accepted{}
+		retireTxnDeliveries(deliveries)
+		return acceptedState
 	}
 	return &frames.Rejected{Error: amqp.NewError(amqp.CondNotImplemented, "unsupported coordinator message")}
+}
+
+func retireTxnDeliveries(deliveries []settledDelivery) {
+	if len(deliveries) == 0 {
+		return
+	}
+	if len(deliveries) == 1 {
+		if deliveries[0].session != nil {
+			deliveries[0].session.RetireDelivery(deliveries[0].deliveryID)
+		}
+		return
+	}
+	bySess := make(map[*amqp.Session][]uint32, 1)
+	for _, sd := range deliveries {
+		if sd.session != nil {
+			bySess[sd.session] = append(bySess[sd.session], sd.deliveryID)
+		}
+	}
+	for sess, ids := range bySess {
+		sess.RetireDeliveries(ids)
+	}
+}
+
+func (h *Handler) releaseRollbackLocks(locks []rollbackLock) {
+	if len(locks) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), settleTimeout)
+	defer cancel()
+	byAddr := make(map[broker.Address][]broker.BatchSettlement, 1)
+	for _, rl := range locks {
+		byAddr[rl.addr] = append(byAddr[rl.addr], broker.BatchSettlement{
+			Token:      rl.token,
+			Settlement: broker.Settlement{Kind: broker.SettleRelease},
+		})
+	}
+	for addr, items := range byAddr {
+		_, _ = h.Broker.SettleBatch(ctx, addr, items)
+	}
+}
+
+// canBind checks whether entity can bind to t without mutating t.
+func (t *txn) canBind(entity string, receive bool) (via string, err error) {
+	switch {
+	case t.scope == "":
+		return "", nil
+	case t.scope == entity:
+		return "", nil
+	case !receive && t.received:
+		return t.scope, nil
+	}
+	return "", fmt.Errorf("a transaction cannot span %s and %s: operations on another entity are allowed only as sends via the entity it received from", t.scope, entity)
 }
 
 // bind records the entity an operation touches and checks the transaction
@@ -201,12 +281,13 @@ func (h *Handler) enlistSend(ctx context.Context, state *frames.TransactionalSta
 	}
 	tx.partKey = key
 	tx.ops = append(tx.ops, broker.TxSend(target, via, msgs))
-	return &frames.TransactionalState{TxnID: state.TxnID, Outcome: &frames.Accepted{}}
+	return &frames.TransactionalState{TxnID: state.TxnID, Outcome: acceptedState}
 }
 
 // enlistSettle adds the settlement of a received message to the transaction
-// of state, which is the disposition the client sent.
-func (h *Handler) enlistSettle(ctx context.Context, addr broker.Address, token broker.LockToken, state *frames.TransactionalState) frames.DeliveryState {
+// of state, which is the disposition the client sent, and records the
+// delivery ID + session so commit retires it from unsettled tracking.
+func (h *Handler) enlistSettle(ctx context.Context, sess *amqp.Session, deliveryID uint32, addr broker.Address, token broker.LockToken, state *frames.TransactionalState) frames.DeliveryState {
 	tx := h.txnTable(ctx).get(state.TxnID)
 	if tx == nil {
 		return txnError(condTxnUnknownID, "the transaction is unknown or already discharged")
@@ -221,11 +302,126 @@ func (h *Handler) enlistSettle(ctx context.Context, addr broker.Address, token b
 		return &frames.Rejected{Error: amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("the transaction is bound to %s, not %s", tx.scope, addr.Entity.DisplayPath()))}
 	}
 	tx.ops = append(tx.ops, broker.TxSettle(addr, token, s))
+	tx.deliveries = append(tx.deliveries, settledDelivery{session: sess, deliveryID: deliveryID})
 	return state
 }
 
-// settlementOf maps the outcome of a transactional disposition to a
-// settlement; false means the outcome is not terminal.
+// enlistManagementSettle enlists a $management update-disposition batch in txnID.
+func (h *Handler) enlistManagementSettle(ctx context.Context, txnID []byte, addr broker.Address, tokens []broker.LockToken, s broker.Settlement) error {
+	tx := h.txnTable(ctx).get(txnID)
+	if tx == nil {
+		return amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if _, err := tx.bind(addr.Entity.Path, true); err != nil || tx.scope != addr.Entity.Path {
+		return amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("the transaction is bound to %s, not %s", tx.scope, addr.Entity.DisplayPath()))
+	}
+	for _, tok := range tokens {
+		tx.ops = append(tx.ops, broker.TxSettle(addr, tok, s))
+	}
+	return nil
+}
+
+// enlistSchedule reserves sequence numbers and enlists scheduled messages in
+// txnID via Broker.ReserveScheduled + broker.TxSchedule.
+func (h *Handler) enlistSchedule(ctx context.Context, txnID []byte, addr broker.Address, msgs []broker.IncomingMessage) ([]int64, error) {
+	tx := h.txnTable(ctx).get(txnID)
+	if tx == nil {
+		return nil, amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
+	tx.mu.Lock()
+	if _, err := tx.canBind(addr.Entity.Path, false); err != nil {
+		tx.mu.Unlock()
+		return nil, amqp.NewError(amqp.CondNotAllowed, err.Error())
+	}
+	if _, err := broker.ValidateTransactionSend(addr.Entity, msgs, tx.partKey); err != nil {
+		tx.mu.Unlock()
+		return nil, err
+	}
+	tx.mu.Unlock()
+
+	seqs, err := h.Broker.ReserveScheduled(ctx, addr.String(), msgs)
+	if err != nil {
+		return nil, err
+	}
+
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	via, err := tx.bind(addr.Entity.Path, false)
+	if err != nil {
+		return nil, amqp.NewError(amqp.CondNotAllowed, err.Error())
+	}
+	key, err := broker.ValidateTransactionSend(addr.Entity, msgs, tx.partKey)
+	if err != nil {
+		return nil, err
+	}
+	tx.partKey = key
+	tx.ops = append(tx.ops, broker.TxSchedule(addr.Entity.Path, via, msgs, seqs))
+	return seqs, nil
+}
+
+// enlistCancelScheduled enlists scheduled message cancellation in txnID.
+func (h *Handler) enlistCancelScheduled(ctx context.Context, txnID []byte, addr broker.Address, seqs []int64) error {
+	tx := h.txnTable(ctx).get(txnID)
+	if tx == nil {
+		return amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if _, err := tx.bind(addr.Entity.Path, false); err != nil {
+		return amqp.NewError(amqp.CondNotAllowed, err.Error())
+	}
+	tx.ops = append(tx.ops, broker.TxCancelScheduled(addr, seqs))
+	return nil
+}
+
+// enlistReceiveDeferred performs receive-by-sequence-number inside txnID. In
+// ReceiveAndDelete mode, messages are locked now and completed atomically on
+// commit (or released back to deferred on rollback).
+func (h *Handler) enlistReceiveDeferred(ctx context.Context, txnID []byte, addr broker.Address, seqs []int64, mode broker.ReceiveMode, session string) ([]*broker.Delivery, error) {
+	tx := h.txnTable(ctx).get(txnID)
+	if tx == nil {
+		return nil, amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
+	tx.mu.Lock()
+	if _, err := tx.canBind(addr.Entity.Path, true); err != nil || (tx.scope != "" && tx.scope != addr.Entity.Path) {
+		scope := tx.scope
+		tx.mu.Unlock()
+		return nil, amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("the transaction is bound to %s, not %s", scope, addr.Entity.DisplayPath()))
+	}
+	tx.mu.Unlock()
+
+	// Always acquire PeekLock first so ReceiveAndDelete deletions only take
+	// effect when the transaction commits.
+	ds, err := h.Broker.ReceiveDeferred(ctx, addr, seqs, broker.PeekLock, session)
+	if err != nil || len(ds) == 0 {
+		return ds, err
+	}
+
+	tx.mu.Lock()
+	if _, err := tx.bind(addr.Entity.Path, true); err != nil || tx.scope != addr.Entity.Path {
+		scope := tx.scope
+		tx.mu.Unlock()
+		locks := make([]rollbackLock, len(ds))
+		for i, d := range ds {
+			locks[i] = rollbackLock{addr: addr, token: d.LockToken}
+		}
+		h.releaseRollbackLocks(locks)
+		return nil, amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("the transaction is bound to %s, not %s", scope, addr.Entity.DisplayPath()))
+	}
+	if mode == broker.ReceiveAndDelete {
+		for _, d := range ds {
+			tx.ops = append(tx.ops, broker.TxSettle(addr, d.LockToken, broker.Settlement{Kind: broker.SettleComplete}))
+			tx.rollbackLocks = append(tx.rollbackLocks, rollbackLock{addr: addr, token: d.LockToken})
+		}
+	}
+	tx.mu.Unlock()
+	return ds, nil
+}
+
+// settlementOf maps a terminal delivery outcome to a broker settlement; false
+// means the outcome is not terminal.
 func settlementOf(outcome frames.DeliveryState) (broker.Settlement, bool) {
 	switch s := outcome.(type) {
 	case *frames.Accepted:

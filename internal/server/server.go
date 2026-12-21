@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqpsb"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/auth"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/portal"
@@ -227,11 +228,12 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s := &Server{started: time.Now(), opts: opts, dev: dev, entra: entra, namespaces: map[string]*Namespace{}}
 	s.router = &router{s: s}
 	s.amqp = &amqp.Server{
-		Handler:        s.router,
-		MaxMessageSize: opts.MaxMessageSize,
-		OnConnect:      s.router.connected,
-		OnDisconnect:   s.router.disconnected,
-		Logger:         logger,
+		Handler:           s.router,
+		MaxMessageSize:    opts.MaxMessageSize,
+		OnConnect:         s.router.connected,
+		OnDisconnect:      s.router.disconnected,
+		AuthenticatePlain: s.authenticatePlain,
+		Logger:            logger,
 	}
 	declared := []NamespaceOptions{{
 		Name: opts.Namespace, Queues: opts.Queues, Topics: opts.Topics, Policies: opts.Policies,
@@ -444,11 +446,27 @@ func (s *Server) handshake(c net.Conn) (net.Conn, protocol, error) {
 	return c, proto, err
 }
 
+// authenticatePlain validates SASL PLAIN credentials against namespace SAS
+// policies when authentication is enabled, and preserves anonymous access
+// when auth is off.
+func (s *Server) authenticatePlain(ctx context.Context, _, authcid, password string) (any, error) {
+	if s.opts.Auth == auth.ModeNone {
+		return nil, nil
+	}
+	nss := s.Namespaces()
+	auths := make([]*auth.Authority, len(nss))
+	for i, ns := range nss {
+		auths[i] = ns.auth
+	}
+	return amqpsb.AuthenticatePlain(ctx, auths, authcid, password)
+}
+
 // httpHandler serves AMQP over WebSocket and hands every other request to
 // the namespace it is for.
 func (s *Server) httpHandler() http.Handler {
 	root := http.NewServeMux()
 	root.Handle(webSocketPath, http.HandlerFunc(s.serveWebSocket))
+	root.Handle(webSocketPath+"/{$}", http.HandlerFunc(s.serveWebSocket))
 	if s.dev != nil {
 		root.HandleFunc("GET /$auth/jwks.json", s.serveJWKS)
 		root.HandleFunc("POST /$auth/token", s.serveDevToken)

@@ -2,6 +2,7 @@ package amqpsb
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"strings"
 	"sync"
@@ -62,20 +63,130 @@ func (h *Handler) claimsOf(ctx context.Context) *connClaims {
 	return v.(*connClaims)
 }
 
+// saslGrant scopes a SASL PLAIN authentication result to the exact Authority
+// that verified it, preventing credentials from leaking across namespaces.
+type saslGrant struct {
+	authority *auth.Authority
+	claims    *auth.Claims
+}
+
+// saslClaims extracts any claims authenticated during SASL PLAIN negotiation
+// for h's authority.
+func (h *Handler) saslClaims(ctx context.Context) *auth.Claims {
+	switch v := amqp.SASLIdentity(ctx).(type) {
+	case saslGrant:
+		if v.authority == h.Auth {
+			return v.claims
+		}
+	case map[*auth.Authority]*auth.Claims:
+		return v[h.Auth]
+	case *auth.Claims:
+		return v
+	}
+	return nil
+}
+
+// AuthenticatePlain validates SASL PLAIN credentials (policy keyName + SAS key
+// or SharedAccessSignature token) against the given authorities. When
+// authentication is disabled on every authority, it accepts any credentials
+// and returns (nil, nil).
+func AuthenticatePlain(ctx context.Context, authorities []*auth.Authority, authcid, password string) (any, error) {
+	anyEnabled := false
+	for _, a := range authorities {
+		if a.Enabled() {
+			anyEnabled = true
+			break
+		}
+	}
+	if !anyEnabled {
+		return nil, nil
+	}
+	if len(authorities) == 1 {
+		cl, err := authenticatePlainAuthority(ctx, authorities[0], authcid, password)
+		if err != nil {
+			return nil, err
+		}
+		return saslGrant{authority: authorities[0], claims: cl}, nil
+	}
+	matched := make(map[*auth.Authority]*auth.Claims)
+	var lastErr error
+	for _, a := range authorities {
+		if !a.Enabled() {
+			continue
+		}
+		cl, err := authenticatePlainAuthority(ctx, a, authcid, password)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		matched[a] = cl
+	}
+	if len(matched) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, auth.ErrUnauthorized
+	}
+	return matched, nil
+}
+
+func authenticatePlainAuthority(ctx context.Context, a *auth.Authority, authcid, password string) (*auth.Claims, error) {
+	if !a.LocalAuthEnabled() {
+		return nil, auth.ErrLocalAuthOff
+	}
+	if trimmed := strings.TrimSpace(password); len(trimmed) >= len("SharedAccessSignature ") &&
+		strings.EqualFold(trimmed[:len("SharedAccessSignature ")], "SharedAccessSignature ") {
+		cl, err := a.Authenticate(ctx, "", "", trimmed)
+		if err != nil {
+			return nil, err
+		}
+		return cl, nil
+	}
+	if authcid == "" || password == "" {
+		return nil, auth.ErrUnauthorized
+	}
+	var grants []auth.Grant
+	for _, p := range a.Policies("", true) {
+		if p.Name != authcid {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(password), []byte(p.PrimaryKey)) == 1 ||
+			subtle.ConstantTimeCompare([]byte(password), []byte(p.SecondaryKey)) == 1 {
+			grants = append(grants, auth.Grant{Scope: p.Scope, Rights: p.Rights})
+		}
+	}
+	if len(grants) == 0 {
+		return nil, auth.ErrUnauthorized
+	}
+	return &auth.Claims{
+		Grants:    grants,
+		Principal: authcid,
+		Source:    "sasl-plain",
+	}, nil
+}
+
 // authorized reports whether the connection may use right on the entity at
 // path. Without authentication everything is allowed.
 func (h *Handler) authorized(ctx context.Context, path string, right auth.Right) bool {
 	if !h.Auth.Enabled() {
 		return true
 	}
-	return h.claimsOf(ctx).allows(path, right, time.Now())
+	now := time.Now()
+	if cl := h.saslClaims(ctx); cl != nil && cl.Allows(path, right, now) {
+		return true
+	}
+	return h.claimsOf(ctx).allows(path, right, now)
 }
 
 func (h *Handler) authorizedAny(ctx context.Context, path string) bool {
 	if !h.Auth.Enabled() {
 		return true
 	}
-	return h.claimsOf(ctx).allowsAny(path, time.Now())
+	now := time.Now()
+	if cl := h.saslClaims(ctx); cl != nil && cl.AllowsAny(path, now) {
+		return true
+	}
+	return h.claimsOf(ctx).allowsAny(path, now)
 }
 
 // unauthorized is the error Service Bus answers when a link needs a claim
