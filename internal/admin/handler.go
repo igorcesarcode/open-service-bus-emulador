@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -246,7 +247,11 @@ func notFound(kind, path string) error {
 func (h *Handler) namespaceInfo(req *request) (int, string, error) {
 	name := h.Namespace
 	if name == "" {
-		name, _, _ = strings.Cut(req.r.Host, ":")
+		if host, _, err := net.SplitHostPort(req.r.Host); err == nil {
+			name = host
+		} else {
+			name = strings.Trim(req.r.Host, "[]")
+		}
 	}
 	var w xmlWriter
 	writeEntry(&w, req.base, "$namespaceinfo", name, h.started, h.started, func(w *xmlWriter) {

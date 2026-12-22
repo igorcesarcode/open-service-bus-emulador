@@ -45,7 +45,12 @@ type conn struct {
 	sessionsIn  map[uint16]*Session
 	sessionsOut map[uint16]*Session
 
-	reqs     chan func()
+	reqMu     sync.Mutex
+	reqQ      []func()
+	reqHead   int
+	reqClosed bool
+	reqWake   chan struct{}
+
 	done     chan struct{}
 	closed   atomic.Bool
 	stopOnce sync.Once
@@ -70,7 +75,7 @@ func newConn(s *Server, nc net.Conn) *conn {
 		cancel:       cancel,
 		sessionsIn:   make(map[uint16]*Session),
 		sessionsOut:  make(map[uint16]*Session),
-		reqs:         make(chan func(), connQueueDepth),
+		reqWake:      make(chan struct{}, 1),
 		done:         make(chan struct{}),
 		stopCh:       make(chan struct{}),
 		writeScratch: make([]byte, 0, 256),
@@ -87,33 +92,85 @@ func (c *conn) shutdown(err *frames.Error) {
 	})
 }
 
-// post schedules fn to run on the frame loop. It reports false if the
-// connection has already finished.
-func (c *conn) post(fn func()) bool {
+// enqueueReq appends fn to the FIFO frame-loop request queue without blocking
+// or spawning goroutines. It reports false once the connection has closed.
+func (c *conn) enqueueReq(fn func()) bool {
 	if c.closed.Load() {
 		return false
 	}
-	select {
-	case c.reqs <- fn:
-		return true
-	case <-c.done:
+	c.reqMu.Lock()
+	if c.reqClosed {
+		c.reqMu.Unlock()
 		return false
 	}
+	wasEmpty := c.reqHead == len(c.reqQ)
+	c.reqQ = append(c.reqQ, fn)
+	c.reqMu.Unlock()
+	if wasEmpty {
+		select {
+		case c.reqWake <- struct{}{}:
+		default:
+		}
+	}
+	return true
 }
 
-// postNonBlocking enqueues fn on the buffered reqs queue without spawning a
-// goroutine when space is available, falling back to a goroutine only if the
-// buffer is momentarily full (safe to invoke from the frame loop itself).
+// post schedules fn to run on the frame loop in FIFO order. It reports false
+// if the connection has already finished.
+func (c *conn) post(fn func()) bool {
+	return c.enqueueReq(fn)
+}
+
+// postNonBlocking schedules fn to run on the frame loop in strict FIFO order
+// without blocking or spawning goroutines (safe to invoke from the frame loop
+// itself).
 func (c *conn) postNonBlocking(fn func()) {
-	if c.closed.Load() {
+	c.enqueueReq(fn)
+}
+
+// drainReqs runs up to connMaxDrain queued callbacks on the frame loop.
+func (c *conn) drainReqs(batch *[]func()) {
+	c.reqMu.Lock()
+	avail := len(c.reqQ) - c.reqHead
+	if avail == 0 {
+		c.reqMu.Unlock()
 		return
 	}
-	select {
-	case c.reqs <- fn:
-	case <-c.done:
-	default:
-		go c.post(fn)
+	n := min(avail, connMaxDrain)
+	out := (*batch)[:0]
+	out = append(out, c.reqQ[c.reqHead:c.reqHead+n]...)
+	clear(c.reqQ[c.reqHead : c.reqHead+n])
+	c.reqHead += n
+	more := c.reqHead < len(c.reqQ)
+	if !more {
+		c.reqHead = 0
+		if cap(c.reqQ) > 256 {
+			c.reqQ = nil
+		} else {
+			c.reqQ = c.reqQ[:0]
+		}
 	}
+	c.reqMu.Unlock()
+	if more {
+		select {
+		case c.reqWake <- struct{}{}:
+		default:
+		}
+	}
+	for i, fn := range out {
+		fn()
+		out[i] = nil
+	}
+	*batch = out[:0]
+}
+
+func (c *conn) closeReqs() {
+	c.reqMu.Lock()
+	c.reqClosed = true
+	clear(c.reqQ[c.reqHead:])
+	c.reqQ = nil
+	c.reqHead = 0
+	c.reqMu.Unlock()
 }
 
 func (c *conn) serve() {
@@ -121,13 +178,16 @@ func (c *conn) serve() {
 	defer c.cancel()
 	defer func() {
 		c.closed.Store(true)
+		c.closeReqs()
 		close(c.done)
 	}()
 
 	// A peer that connects but never completes the handshake must not hold
 	// up shutdown, so unblock its reads when shutdown is requested.
 	handshakeDone := make(chan struct{})
+	stopperDone := make(chan struct{})
 	go func() {
+		defer close(stopperDone)
 		select {
 		case <-c.stopCh:
 			c.nc.SetDeadline(time.Now())
@@ -136,6 +196,7 @@ func (c *conn) serve() {
 	}()
 	err := c.handshake()
 	close(handshakeDone)
+	<-stopperDone
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			c.log.Debug("amqp handshake failed", "err", err)
@@ -167,6 +228,12 @@ func (c *conn) serve() {
 func (c *conn) handshake() error {
 	c.nc.SetDeadline(time.Now().Add(handshakeTimeout))
 	defer c.nc.SetDeadline(time.Time{})
+	select {
+	case <-c.stopCh:
+		c.nc.SetDeadline(time.Now())
+		return ErrServerClosed
+	default:
+	}
 
 	hdr, err := c.readProtocolHeader()
 	if err != nil {
@@ -352,6 +419,7 @@ func (c *conn) readLoop(out chan<- frames.Frame, errc chan<- error) {
 		select {
 		case out <- f:
 		case <-c.done:
+			f.Release()
 			return
 		}
 	}
@@ -371,14 +439,15 @@ func (c *conn) run(incoming <-chan frames.Frame, readErr <-chan error) error {
 		c.lastWrite = time.Now()
 	}
 
+	var reqBatch []func()
 	for {
 		select {
 		case f := <-incoming:
 			if err := c.handleFrame(f); err != nil {
 				return c.finishRunError(err)
 			}
-		case fn := <-c.reqs:
-			fn()
+		case <-c.reqWake:
+			c.drainReqs(&reqBatch)
 		case <-hbCh:
 			if time.Since(c.lastWrite) >= hbInterval {
 				if err := c.writeFrame(frames.TypeAMQP, 0, nil, nil); err != nil {
@@ -388,8 +457,21 @@ func (c *conn) run(incoming <-chan frames.Frame, readErr <-chan error) error {
 		case err := <-readErr:
 			if errors.Is(err, frames.ErrFrameTooLarge) {
 				c.closeWithError(NewError(CondFramingError, err.Error()))
+				return err
 			}
-			return err
+			// Drain all frames readLoop already buffered before EOF/error so
+			// trailing messages, dispositions, or Close frames are never dropped.
+			for {
+				select {
+				case f := <-incoming:
+					if herr := c.handleFrame(f); herr != nil {
+						return c.finishRunError(herr)
+					}
+				default:
+					_ = c.flush()
+					return err
+				}
+			}
 		case <-c.stopCh:
 			return c.handleStop()
 		}
@@ -403,8 +485,8 @@ func (c *conn) run(incoming <-chan frames.Frame, readErr <-chan error) error {
 					return c.finishRunError(err)
 				}
 				continue
-			case fn := <-c.reqs:
-				fn()
+			case <-c.reqWake:
+				c.drainReqs(&reqBatch)
 				continue
 			case <-c.stopCh:
 				return c.handleStop()
@@ -478,6 +560,7 @@ func (c *conn) teardown() {
 }
 
 func (c *conn) handleFrame(f frames.Frame) error {
+	defer f.Release()
 	if c.log.Enabled(c.ctx, slog.LevelDebug-4) {
 		c.log.Log(c.ctx, slog.LevelDebug-4, "amqp recv", "channel", f.Channel, "frame", fmt.Sprintf("%+v", f.Body))
 	}
@@ -580,10 +663,10 @@ func (c *conn) writeFrame(typ uint8, channel uint16, body frames.Body, payload [
 	return err
 }
 
-// writeEncodedFrame writes a pre-encoded performative and payload directly to
-// the buffered writer.
-func (c *conn) writeEncodedFrame(typ uint8, channel uint16, perf, payload []byte) error {
-	return frames.WriteEncodedFrame(c.bw, typ, channel, perf, payload)
+// writeEncodedFrame2 writes a pre-encoded performative followed by two payload
+// slices directly to the buffered writer without copying them together.
+func (c *conn) writeEncodedFrame2(typ uint8, channel uint16, perf, payload, tail []byte) error {
+	return frames.WriteEncodedFrame2(c.bw, typ, channel, perf, payload, tail)
 }
 
 type connDataKey struct{}

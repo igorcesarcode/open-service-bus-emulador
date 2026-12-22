@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 )
 
@@ -28,7 +29,8 @@ func HTTP(h http.Handler, component string) http.Handler {
 			attribute.String("url.path", r.URL.Path), attribute.String("osb.component", component))
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		h.ServeHTTP(sw, r.WithContext(ctx))
+		r = r.WithContext(ctx)
+		h.ServeHTTP(sw, r)
 		route := r.Pattern
 		if route == "" {
 			route = "unmatched"
@@ -40,7 +42,7 @@ func HTTP(h http.Handler, component string) http.Handler {
 		span.SetName("http.server " + r.Method + " " + route)
 		span.SetAttributes(attrs...)
 		if sw.status >= 500 {
-			span.SetStatus(2, "HTTP "+strconv.Itoa(sw.status))
+			span.SetStatus(codes.Error, "HTTP "+strconv.Itoa(sw.status))
 		}
 		span.End()
 		Add(ctx, HTTPRequests, 1, attrs...)

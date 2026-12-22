@@ -10,7 +10,6 @@ package metrics
 import (
 	"fmt"
 	"io"
-	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -130,11 +129,14 @@ type total struct {
 	name   Name
 }
 
-// sealedVal marks a minuteSlot counter that Drain has collected. Because
-// normal increments are positive and far below 2^62, an atomic Add(n) that
-// observes a negative result knows it raced after Drain's Swap(sealedVal)
-// and falls back to the cold path without losing or double-counting n.
-const sealedVal = math.MinInt64
+// sealedVal marks a minuteSlot counter that Drain has collected. Choosing
+// -(1<<62) with sealedThreshold = -(1<<61) keeps both positive and negative
+// counter deltas safely above sealedThreshold while any racing Add(+/-n) on a
+// sealed counter stays below sealedThreshold without int64 underflow.
+const (
+	sealedVal       = -(1 << 62)
+	sealedThreshold = -(1 << 61)
+)
 
 type minuteSlot struct {
 	minute int64
@@ -153,8 +155,9 @@ type EntityCounters struct {
 
 	// coldMu only serializes minute rollovers, Drain, Pending, Restore, and
 	// out-of-order minute writes. Normal same-minute increments never lock it.
-	coldMu sync.Mutex
-	closed map[int64]*minuteSlot
+	coldMu    sync.Mutex
+	closed    map[int64]*minuteSlot
+	forgotten atomic.Bool
 }
 
 func newEntityCounters(rec *Recorder, entity string) *EntityCounters {
@@ -167,27 +170,35 @@ func newEntityCounters(rec *Recorder, entity string) *EntityCounters {
 // addIndex records n for counter idx in minute m on this entity alone.
 func (ec *EntityCounters) addIndex(m int64, idx int, n int64) {
 	ec.totals[idx].Add(n)
-	if n > 0 {
-		if slot := ec.cur.Load(); slot != nil && slot.minute == m {
-			if slot.vals[idx].Add(n) >= 0 {
-				return
-			}
+	if slot := ec.cur.Load(); slot != nil && slot.minute == m {
+		if slot.vals[idx].Add(n) > sealedThreshold {
+			return
 		}
 	}
 	ec.addBucketSlow(m, idx, n)
 }
 
 // addBucketSlow updates the minute bucket under coldMu (does not touch totals).
+// Because drain removes slots from cur and closed under coldMu before sealing
+// them, every slot reachable via cur or closed under coldMu is unsealed.
 func (ec *EntityCounters) addBucketSlow(m int64, idx int, n int64) {
 	ec.coldMu.Lock()
 	defer ec.coldMu.Unlock()
 	slot := ec.cur.Load()
 	if slot != nil && slot.minute == m {
-		if slot.vals[idx].Add(n) >= 0 || n < 0 {
-			return
-		}
+		slot.vals[idx].Add(n)
+		return
 	}
 	if slot == nil || m > slot.minute {
+		if existing, ok := ec.closed[m]; ok {
+			delete(ec.closed, m)
+			existing.vals[idx].Add(n)
+			ec.cur.Store(existing)
+			if slot != nil {
+				ec.parkClosedLocked(slot)
+			}
+			return
+		}
 		ns := &minuteSlot{minute: m}
 		ns.vals[idx].Store(n)
 		ec.cur.Store(ns)
@@ -204,11 +215,7 @@ func (ec *EntityCounters) addBucketSlow(m int64, idx int, n int64) {
 		old = &minuteSlot{minute: m}
 		ec.closed[m] = old
 	}
-	if old.vals[idx].Add(n) < 0 && n > 0 {
-		fresh := &minuteSlot{minute: m}
-		fresh.vals[idx].Store(n)
-		ec.closed[m] = fresh
-	}
+	old.vals[idx].Add(n)
 }
 
 func (ec *EntityCounters) parkClosedLocked(slot *minuteSlot) {
@@ -217,7 +224,7 @@ func (ec *EntityCounters) parkClosedLocked(slot *minuteSlot) {
 	}
 	if existing, ok := ec.closed[slot.minute]; ok {
 		for i := range numCounters {
-			if v := slot.vals[i].Swap(sealedVal); v > 0 {
+			if v := slot.vals[i].Swap(sealedVal); v != 0 && v > sealedThreshold {
 				existing.vals[i].Add(v)
 			}
 		}
@@ -251,7 +258,7 @@ func (ec *EntityCounters) drain(curMinute int64, all bool, out []Sample) []Sampl
 
 	for _, slot := range toSeal {
 		for i := range numCounters {
-			if v := slot.vals[i].Swap(sealedVal); v > 0 {
+			if v := slot.vals[i].Swap(sealedVal); v != 0 && v > sealedThreshold {
 				out = append(out, Sample{Entity: ec.entity, Minute: slot.minute, Name: counterNames[i], Value: v})
 			}
 		}
@@ -259,19 +266,26 @@ func (ec *EntityCounters) drain(curMinute int64, all bool, out []Sample) []Sampl
 	return out
 }
 
+func (ec *EntityCounters) hasNoBuckets() bool {
+	ec.coldMu.Lock()
+	empty := ec.cur.Load() == nil && len(ec.closed) == 0
+	ec.coldMu.Unlock()
+	return empty
+}
+
 func (ec *EntityCounters) pending(out []Sample) []Sample {
 	ec.coldMu.Lock()
 	defer ec.coldMu.Unlock()
 	if slot := ec.cur.Load(); slot != nil {
 		for i := range numCounters {
-			if v := slot.vals[i].Load(); v > 0 {
+			if v := slot.vals[i].Load(); v != 0 && v > sealedThreshold {
 				out = append(out, Sample{Entity: ec.entity, Minute: slot.minute, Name: counterNames[i], Value: v})
 			}
 		}
 	}
 	for _, slot := range ec.closed {
 		for i := range numCounters {
-			if v := slot.vals[i].Load(); v > 0 {
+			if v := slot.vals[i].Load(); v != 0 && v > sealedThreshold {
 				out = append(out, Sample{Entity: ec.entity, Minute: slot.minute, Name: counterNames[i], Value: v})
 			}
 		}
@@ -292,7 +306,7 @@ func (ec *EntityCounters) appendTotals(out []Total) []Total {
 // topic of a subscription), and once on the namespace. Zero allocations,
 // zero map lookups, and lock-free on the hot path.
 func (ec *EntityCounters) Add(at time.Time, name Name, n int64, parent *EntityCounters) {
-	if n == 0 {
+	if ec == nil || n == 0 {
 		return
 	}
 	m := Minute(at)
@@ -306,7 +320,7 @@ func (ec *EntityCounters) Add(at time.Time, name Name, n int64, parent *EntityCo
 		return
 	}
 	ec.rec.ns.addIndex(m, idx, n)
-	if ec != nil && ec != ec.rec.ns {
+	if ec != ec.rec.ns {
 		ec.addIndex(m, idx, n)
 	}
 	if parent != nil && parent != ec.rec.ns && parent != ec {
@@ -320,6 +334,9 @@ func (ec *EntityCounters) Add(at time.Time, name Name, n int64, parent *EntityCo
 // msgCount > 0) for this entity, an optional parent entity (topic), and the
 // namespace — all with a single Minute calculation and zero locks/allocs.
 func (ec *EntityCounters) RecordRequest(at time.Time, outcome Name, msgName Name, msgCount int64, parent *EntityCounters) {
+	if ec == nil {
+		return
+	}
 	m := Minute(at)
 	outIdx := counterIndex(outcome)
 	msgIdx := -1
@@ -336,7 +353,7 @@ func (ec *EntityCounters) RecordRequest(at time.Time, outcome Name, msgName Name
 		}
 	}
 	recordTarget(ec.rec.ns)
-	if ec != nil && ec != ec.rec.ns {
+	if ec != ec.rec.ns {
 		recordTarget(ec)
 	}
 	if parent != nil && parent != ec.rec.ns && parent != ec {
@@ -373,13 +390,14 @@ func (r *Recorder) Entity(entity string) *EntityCounters {
 		return r.ns
 	}
 	m := *r.entMap.Load()
-	if ec, ok := m[entity]; ok {
+	if ec, ok := m[entity]; ok && !ec.forgotten.Load() {
 		return ec
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cur := *r.entMap.Load()
 	if ec, ok := cur[entity]; ok {
+		ec.forgotten.Store(false)
 		return ec
 	}
 	ec := newEntityCounters(r, entity)
@@ -392,9 +410,9 @@ func (r *Recorder) Entity(entity string) *EntityCounters {
 	return ec
 }
 
-// Forget removes an entity's cached handle from future lookups if desired.
-// Existing totals remain in any already-drained samples. (Not required for
-// correctness, provided for symmetry with entity deletion.)
+// Forget marks a deleted entity for safe pruning once Drain has collected all
+// of its pending minute buckets, preventing unbounded entMap growth without
+// dropping undrained samples.
 func (r *Recorder) Forget(entity string) {
 	if entity == Namespace {
 		return
@@ -402,16 +420,9 @@ func (r *Recorder) Forget(entity string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cur := *r.entMap.Load()
-	if _, ok := cur[entity]; !ok {
-		return
+	if ec, ok := cur[entity]; ok {
+		ec.forgotten.Store(true)
 	}
-	next := make(map[string]*EntityCounters, len(cur)-1)
-	for k, v := range cur {
-		if k != entity {
-			next[k] = v
-		}
-	}
-	r.entMap.Store(&next)
 }
 
 // Add adds n to the counter name of each entity, and once to the namespace.
@@ -451,19 +462,48 @@ func (r *Recorder) addExtra(minute int64, name Name, n int64, entities []string)
 }
 
 // Drain removes and returns the buckets of minutes before the minute of
-// at, which are complete. With all, it returns the open ones too.
+// at, which are complete. With all, it returns the open ones too. Any entity
+// marked via Forget whose buckets are now completely drained is pruned from
+// entMap.
 func (r *Recorder) Drain(at time.Time, all bool) []Sample {
 	cur := Minute(at)
 	m := *r.entMap.Load()
-	var out []Sample
-	for _, ec := range m {
+	var (
+		out     []Sample
+		toPrune []string
+	)
+	for name, ec := range m {
 		out = ec.drain(cur, all, out)
+		if name != Namespace && ec.forgotten.Load() && ec.hasNoBuckets() {
+			toPrune = append(toPrune, name)
+		}
 	}
 	r.mu.Lock()
 	for k, v := range r.extraBuckets {
 		if all || k.minute < cur {
 			out = append(out, Sample{k.entity, k.minute, k.name, v})
 			delete(r.extraBuckets, k)
+		}
+	}
+	if len(toPrune) > 0 {
+		curMap := *r.entMap.Load()
+		var drop map[string]struct{}
+		for _, name := range toPrune {
+			if ec, ok := curMap[name]; ok && ec.forgotten.Load() && ec.hasNoBuckets() {
+				if drop == nil {
+					drop = make(map[string]struct{}, len(toPrune))
+				}
+				drop[name] = struct{}{}
+			}
+		}
+		if len(drop) > 0 {
+			next := make(map[string]*EntityCounters, len(curMap)-len(drop))
+			for k, v := range curMap {
+				if _, skip := drop[k]; !skip {
+					next[k] = v
+				}
+			}
+			r.entMap.Store(&next)
 		}
 	}
 	r.mu.Unlock()

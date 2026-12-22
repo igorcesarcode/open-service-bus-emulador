@@ -379,3 +379,17 @@ func TestLoadJSONRuleParametersAndAzureFields(t *testing.T) {
 		t.Errorf("round-trip action parameters (-want +got):\n%s", diff)
 	}
 }
+
+func TestLoadJSONRejectsNestedObjectsAndArraysInRuleParameters(t *testing.T) {
+	for name, paramJSON := range map[string]string{
+		"nested_object": `{"a": {"nested": 1}}`,
+		"nested_array":  `{"a": [1, 2, 3]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := `{"UserConfig":{"Namespaces":[{"Name":"ns","Topics":[{"Name":"t","Subscriptions":[{"Name":"s","Rules":[{"Name":"r","Properties":{"FilterType":"Sql","SqlFilter":{"SqlExpression":"x = @a","Parameters":` + paramJSON + `}}}]}]}]}]}}`
+			if _, err := LoadJSON([]byte(doc)); err == nil {
+				t.Fatalf("LoadJSON(%s) succeeded, want unsupported value type error", name)
+			}
+		})
+	}
+}

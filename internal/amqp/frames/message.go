@@ -2,6 +2,7 @@ package frames
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/encoding"
@@ -84,7 +85,13 @@ func marshalHeader(w *encoding.Writer, h *Header) {
 		w.WriteNull()
 	}
 	if h.TTL != nil {
-		w.WriteUint32(uint32(*h.TTL / time.Millisecond))
+		ms := *h.TTL / time.Millisecond
+		if ms < 0 {
+			ms = 0
+		} else if ms > math.MaxUint32 {
+			ms = math.MaxUint32
+		}
+		w.WriteUint32(uint32(ms))
 	} else {
 		w.WriteNull()
 	}
@@ -320,54 +327,73 @@ func UnmarshalMessage(data []byte) (*Message, error) {
 }
 
 func decodeHeaderReader(r *encoding.Reader) (*Header, error) {
+	h := &Header{}
+	if err := decodeHeaderReaderInto(r, h, nil, nil); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func decodeHeaderReaderInto(r *encoding.Reader, h *Header, prioBuf *uint8, ttlBuf *time.Duration) error {
 	sub, count, err := r.ReadListHeader()
 	if err != nil {
-		return nil, fmt.Errorf("header: %w", err)
+		return fmt.Errorf("header: %w", err)
 	}
-	h := &Header{}
+	*h = Header{}
 	for i := range count {
 		switch i {
 		case 0:
 			if v, _, err := sub.ReadOptionalBool(); err != nil {
-				return nil, fmt.Errorf("header: field 0: %w", err)
+				return fmt.Errorf("header: field 0: %w", err)
 			} else {
 				h.Durable = v
 			}
 		case 1:
 			if v, ok, err := sub.ReadOptionalUint8(); err != nil {
-				return nil, fmt.Errorf("header: field 1: %w", err)
+				return fmt.Errorf("header: field 1: %w", err)
 			} else if ok {
-				h.Priority = &v
+				if prioBuf != nil {
+					*prioBuf = v
+					h.Priority = prioBuf
+				} else {
+					p := v
+					h.Priority = &p
+				}
 			}
 		case 2:
 			if ms, ok, err := sub.ReadOptionalUint32(); err != nil {
-				return nil, fmt.Errorf("header: field 2: %w", err)
+				return fmt.Errorf("header: field 2: %w", err)
 			} else if ok {
 				ttl := time.Duration(ms) * time.Millisecond
-				h.TTL = &ttl
+				if ttlBuf != nil {
+					*ttlBuf = ttl
+					h.TTL = ttlBuf
+				} else {
+					h.TTL = &ttl
+				}
 			}
 		case 3:
 			if v, _, err := sub.ReadOptionalBool(); err != nil {
-				return nil, fmt.Errorf("header: field 3: %w", err)
+				return fmt.Errorf("header: field 3: %w", err)
 			} else {
 				h.FirstAcquirer = v
 			}
 		case 4:
 			if v, _, err := sub.ReadOptionalUint32(); err != nil {
-				return nil, fmt.Errorf("header: field 4: %w", err)
+				return fmt.Errorf("header: field 4: %w", err)
 			} else {
 				h.DeliveryCount = v
 			}
 		default:
 			if err := sub.Skip(); err != nil {
-				return nil, fmt.Errorf("header: field %d: %w", i, err)
+				return fmt.Errorf("header: field %d: %w", i, err)
 			}
 		}
 	}
 	if sub.Len() != 0 {
-		return nil, fmt.Errorf("header: %d unread bytes in list", sub.Len())
+		return fmt.Errorf("header: %d unread bytes in list", sub.Len())
 	}
-	return h, nil
+	return nil
 }
 
 func decodePropertiesReader(r *encoding.Reader) (*Properties, error) {

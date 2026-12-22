@@ -173,16 +173,3 @@ func (s *TransactionalState) MarshalAMQP(w *encoding.Writer) error {
 	w.EndList(m, n)
 	return nil
 }
-
-func decodeTransactionalState(f *fields) (*TransactionalState, error) {
-	id, _ := f.at(0).([]byte)
-	s := &TransactionalState{TxnID: id}
-	if f.present(1) {
-		out, err := DecodeDeliveryState(f.at(1))
-		if err != nil {
-			return nil, err
-		}
-		s.Outcome = out
-	}
-	return s, f.err
-}

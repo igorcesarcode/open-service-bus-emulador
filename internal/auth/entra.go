@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -168,6 +169,11 @@ func NewJWKS(issuer, url string, client *http.Client) *Entra {
 	return newJWKS(issuer, url, client, jwksCacheTTL, jwksMinRefreshWait, time.Now)
 }
 
+type jwksCacheEntry struct {
+	keys    map[string]*rsa.PublicKey
+	fetched time.Time
+}
+
 func newJWKS(issuer, url string, client *http.Client, ttl, minRefresh time.Duration, now func() time.Time) *Entra {
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -176,9 +182,8 @@ func newJWKS(issuer, url string, client *http.Client, ttl, minRefresh time.Durat
 		now = time.Now
 	}
 	var (
-		mu          sync.Mutex
-		keys        map[string]*rsa.PublicKey
-		fetched     time.Time
+		cache       atomic.Pointer[jwksCacheEntry]
+		fetchMu     sync.Mutex
 		lastRefresh time.Time
 	)
 	fetch := func(ctx context.Context) (map[string]*rsa.PublicKey, error) {
@@ -203,32 +208,39 @@ func newJWKS(issuer, url string, client *http.Client, ttl, minRefresh time.Durat
 	return &Entra{
 		Issuer: issuer, Leeway: time.Minute,
 		Keys: func(ctx context.Context) (map[string]*rsa.PublicKey, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if keys != nil && now().Sub(fetched) < ttl {
-				return keys, nil
+			if c := cache.Load(); c != nil && now().Sub(c.fetched) < ttl {
+				return c.keys, nil
+			}
+			fetchMu.Lock()
+			defer fetchMu.Unlock()
+			if c := cache.Load(); c != nil && now().Sub(c.fetched) < ttl {
+				return c.keys, nil
 			}
 			k, err := fetch(ctx)
 			if err != nil {
 				return nil, err
 			}
-			keys, fetched = k, now()
-			return keys, nil
+			cache.Store(&jwksCacheEntry{keys: k, fetched: now()})
+			return k, nil
 		},
 		refreshKeys: func(ctx context.Context) (map[string]*rsa.PublicKey, error) {
-			mu.Lock()
-			defer mu.Unlock()
+			fetchMu.Lock()
+			defer fetchMu.Unlock()
 			t := now()
-			if keys != nil && !lastRefresh.IsZero() && t.Sub(lastRefresh) < minRefresh {
-				return keys, nil
+			if c := cache.Load(); c != nil && !lastRefresh.IsZero() && t.Sub(lastRefresh) < minRefresh {
+				return c.keys, nil
 			}
+			// Record attempt timestamp before and after fetch so failing
+			// refreshes are rate-limited just like successful ones.
+			lastRefresh = t
 			k, err := fetch(ctx)
+			t = now()
+			lastRefresh = t
 			if err != nil {
 				return nil, err
 			}
-			t = now()
-			keys, fetched, lastRefresh = k, t, t
-			return keys, nil
+			cache.Store(&jwksCacheEntry{keys: k, fetched: t})
+			return k, nil
 		},
 	}
 }

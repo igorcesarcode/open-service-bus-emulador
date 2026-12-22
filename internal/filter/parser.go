@@ -372,7 +372,6 @@ func (p *parser) parseProperty() (*propRef, error) {
 type SQLFilter struct {
 	expr       node
 	text       string
-	params     Values
 	normParams map[string]any
 }
 
@@ -380,7 +379,6 @@ type SQLFilter struct {
 // params.
 func (f *SQLFilter) WithParameters(params Values) *SQLFilter {
 	c := *f
-	c.params = params
 	c.normParams = normalizeParams(params)
 	return &c
 }

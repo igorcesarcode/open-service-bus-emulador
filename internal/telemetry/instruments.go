@@ -89,17 +89,23 @@ func Seconds(ctx context.Context, h metric.Float64Histogram, d time.Duration, at
 }
 
 // Gauge registers an observable gauge whose value f computes at each export.
-func Gauge(name, unit, desc string, f func(ctx context.Context, observe func(value int64, attrs ...attribute.KeyValue))) {
-	g, err := meter.Int64ObservableGauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
+// Callers should unregister the returned Registration when shutting down.
+func Gauge(name, unit, desc string, f func(ctx context.Context, observe func(value int64, attrs ...attribute.KeyValue))) metric.Registration {
+	m := otel.Meter(scope)
+	g, err := m.Int64ObservableGauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
 	if err != nil {
-		return
+		return nil
 	}
-	meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+	reg, err := m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
 		f(ctx, func(value int64, attrs ...attribute.KeyValue) {
 			o.ObserveInt64(g, value, metric.WithAttributes(attrs...))
 		})
 		return nil
 	}, g)
+	if err != nil {
+		return nil
+	}
+	return reg
 }
 
 var noFinish = func(*error) {}

@@ -214,15 +214,11 @@ func (s *Modified) MarshalAMQP(w *encoding.Writer) error {
 	return nil
 }
 
-// stateValue returns s as an encodable value, or nil for no state.
-func stateValue(s DeliveryState) any {
-	if s == nil {
-		return nil
-	}
-	return s
+func decodeDeliveryStateReader(r *encoding.Reader) (DeliveryState, error) {
+	return decodeDeliveryStateReaderMode(r, true)
 }
 
-func decodeDeliveryStateReader(r *encoding.Reader) (DeliveryState, error) {
+func decodeDeliveryStateReaderMode(r *encoding.Reader, allowTxn bool) (DeliveryState, error) {
 	rawCode, sym, isSym, err := r.ReadDescriptor()
 	if err != nil {
 		return nil, fmt.Errorf("delivery state: %w", err)
@@ -336,6 +332,9 @@ func decodeDeliveryStateReader(r *encoding.Reader) (DeliveryState, error) {
 		}
 		res = st
 	case codeTransactionalState:
+		if !allowTxn {
+			return nil, fmt.Errorf("delivery state: nested transactional-state is not allowed")
+		}
 		st := &TransactionalState{}
 		for i := range count {
 			switch i {
@@ -347,7 +346,7 @@ func decodeDeliveryStateReader(r *encoding.Reader) (DeliveryState, error) {
 				}
 			case 1:
 				if !sub.PeekNull() {
-					out, err := decodeDeliveryStateReader(&sub)
+					out, err := decodeDeliveryStateReaderMode(&sub, false)
 					if err != nil {
 						return nil, err
 					}
@@ -367,45 +366,4 @@ func decodeDeliveryStateReader(r *encoding.Reader) (DeliveryState, error) {
 		return nil, fmt.Errorf("delivery state: %d unread bytes in list", sub.Len())
 	}
 	return res, nil
-}
-
-// DecodeDeliveryState decodes a described delivery state.
-func DecodeDeliveryState(v any) (DeliveryState, error) {
-	d, ok := v.(encoding.Described)
-	if !ok {
-		return nil, fmt.Errorf("delivery state: value is %T, want described list", v)
-	}
-	code, _ := DescriptorCode(d.Descriptor)
-	f, err := newFields("delivery state", d.Value)
-	if err != nil {
-		return nil, err
-	}
-	switch code {
-	case codeReceived:
-		return &Received{SectionNumber: f.uint32(0), SectionOffset: f.uint64(1)}, f.err
-	case codeAccepted:
-		return &Accepted{}, nil
-	case codeRejected:
-		s := &Rejected{}
-		if f.present(0) {
-			if s.Error, err = decodeError(f.at(0)); err != nil {
-				return nil, err
-			}
-		}
-		return s, nil
-	case codeReleased:
-		return &Released{}, nil
-	case codeModified:
-		return &Modified{
-			DeliveryFailed:     f.bool(0),
-			UndeliverableHere:  f.bool(1),
-			MessageAnnotations: f.fieldsMap(2),
-		}, f.err
-	case codeDeclared:
-		id, _ := f.at(0).([]byte)
-		return &Declared{TxnID: id}, f.err
-	case codeTransactionalState:
-		return decodeTransactionalState(f)
-	}
-	return nil, fmt.Errorf("unknown delivery state descriptor %v", d.Descriptor)
 }

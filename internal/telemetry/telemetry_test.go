@@ -13,6 +13,8 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -141,5 +143,88 @@ func TestExportsOverHTTP(t *testing.T) {
 		if paths[p] == 0 {
 			t.Errorf("nothing was posted to %s; got %v", p, paths)
 		}
+	}
+}
+
+func TestHTTPMiddlewareRouteAnd5xxStatus(t *testing.T) {
+	rec := recording(t)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") == "boom" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	h := HTTP(mux, "admin")
+
+	wOK := httptest.NewRecorder()
+	h.ServeHTTP(wOK, httptest.NewRequest(http.MethodGet, "/items/42", nil))
+
+	wErr := httptest.NewRecorder()
+	h.ServeHTTP(wErr, httptest.NewRequest(http.MethodGet, "/items/boom", nil))
+
+	spans := rec.Ended()
+	if len(spans) != 2 {
+		t.Fatalf("got %d spans, want 2", len(spans))
+	}
+
+	okSpan := spans[0]
+	if okSpan.Name() != "http.server GET GET /items/{id}" {
+		t.Errorf("ok span name = %q, want route pattern included", okSpan.Name())
+	}
+	if !slices.Contains(okSpan.Attributes(), attribute.String("http.route", "GET /items/{id}")) {
+		t.Errorf("ok span attributes = %v, want http.route=GET /items/{id}", okSpan.Attributes())
+	}
+	if okSpan.Status().Code != codes.Unset {
+		t.Errorf("ok span status = %v, want Unset", okSpan.Status())
+	}
+
+	errSpan := spans[1]
+	if !slices.Contains(errSpan.Attributes(), attribute.String("http.route", "GET /items/{id}")) {
+		t.Errorf("5xx span attributes = %v, want http.route=GET /items/{id}", errSpan.Attributes())
+	}
+	if errSpan.Status().Code != codes.Error {
+		t.Errorf("5xx span status code = %v, want codes.Error (%d)", errSpan.Status().Code, codes.Error)
+	}
+	if errSpan.Status().Description != "HTTP 503" {
+		t.Errorf("5xx span status description = %q, want HTTP 503", errSpan.Status().Description)
+	}
+}
+
+func TestGaugeReturnsUnregisterableRegistration(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	prev := otel.GetMeterProvider()
+	otel.SetMeterProvider(mp)
+	defer func() {
+		otel.SetMeterProvider(prev)
+		_ = mp.Shutdown(context.Background())
+	}()
+
+	calls := 0
+	reg := Gauge("osb.unit.test_gauge", "{item}", "test gauge", func(_ context.Context, observe func(int64, ...attribute.KeyValue)) {
+		calls++
+		observe(7)
+	})
+	if reg == nil {
+		t.Fatal("Gauge() returned nil registration")
+	}
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls before Unregister = %d, want 1", calls)
+	}
+	if err := reg.Unregister(); err != nil {
+		t.Fatalf("Unregister() error: %v", err)
+	}
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls after Unregister = %d, want 1", calls)
 	}
 }

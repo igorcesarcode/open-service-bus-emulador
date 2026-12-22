@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -376,17 +377,22 @@ func (v *jsonValues) UnmarshalJSON(data []byte) error {
 	}
 	out := make(jsonValues, len(raw))
 	for k, val := range raw {
-		if n, ok := val.(json.Number); ok {
-			if i, err := n.Int64(); err == nil {
+		switch x := val.(type) {
+		case nil, bool, string:
+			out[k] = x
+		case json.Number:
+			if i, err := x.Int64(); err == nil {
 				out[k] = i
 				continue
 			}
-			if f, err := n.Float64(); err == nil {
-				out[k] = f
-				continue
+			f, err := x.Float64()
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return fmt.Errorf("parameter %q: invalid number %q", k, x)
 			}
+			out[k] = f
+		default:
+			return fmt.Errorf("parameter %q: unsupported value type %T", k, val)
 		}
-		out[k] = val
 	}
 	*v = out
 	return nil

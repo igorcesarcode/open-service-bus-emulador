@@ -285,3 +285,80 @@ func BenchmarkEntityCountersRecordRequestParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestNegativeDeltaPreservesSiblingCountersAndNoDoubleCount(t *testing.T) {
+	r := NewRecorder()
+	ec := r.Entity("orders")
+
+	// Set a sibling counter in minute t0 and a newer minute t1 so t0 parks in closed.
+	ec.Add(t0, IncomingRequests, 10, nil)
+	ec.Add(t0, OutgoingMessages, 5, nil)
+	ec.Add(t0.Add(time.Minute), IncomingRequests, 1, nil)
+
+	// Apply negative then positive deltas to both open (t1) and closed (t0) minutes.
+	ec.Add(t0, OutgoingMessages, -8, nil) // net -3 in closed[t0]
+	ec.Add(t0, OutgoingMessages, 4, nil)  // net +1 in closed[t0]; must NOT wipe IncomingRequests=10!
+	ec.Add(t0.Add(time.Minute), OutgoingMessages, -5, nil)
+	ec.Add(t0.Add(time.Minute), OutgoingMessages, 2, nil) // net -3 in cur[t1]; must NOT double count!
+
+	samples := r.Drain(t0.Add(2*time.Minute), true)
+	got := map[string]int64{}
+	for _, s := range samples {
+		if s.Entity == "orders" {
+			got[string(s.Name)+"@"+time.Unix(s.Minute*60, 0).UTC().Format("15:04")] += s.Value
+		}
+	}
+	if got["IncomingRequests@10:00"] != 10 {
+		t.Errorf("sibling IncomingRequests@10:00 = %d, want 10 (was wiped!)", got["IncomingRequests@10:00"])
+	}
+	if got["OutgoingMessages@10:00"] != 1 {
+		t.Errorf("OutgoingMessages@10:00 = %d, want 1", got["OutgoingMessages@10:00"])
+	}
+	if got["IncomingRequests@10:01"] != 1 {
+		t.Errorf("IncomingRequests@10:01 = %d, want 1", got["IncomingRequests@10:01"])
+	}
+	if got["OutgoingMessages@10:01"] != -3 {
+		t.Errorf("OutgoingMessages@10:01 = %d, want -3", got["OutgoingMessages@10:01"])
+	}
+
+	// Nil EntityCounters must not panic.
+	var nilEC *EntityCounters
+	nilEC.Add(t0, IncomingMessages, 1, nil)
+	nilEC.RecordRequest(t0, SuccessfulRequests, IncomingMessages, 1, nil)
+}
+
+func TestForgetDrainsThenPrunesSafely(t *testing.T) {
+	r := NewRecorder()
+	ec := r.Entity("ephemeral")
+	ec.Add(t0, IncomingMessages, 7, nil)
+
+	// Forget must NOT drop undrained buckets.
+	r.Forget("ephemeral")
+	if p := r.Pending("ephemeral"); len(p) != 1 || p[0].Value != 7 {
+		t.Fatalf("Pending after Forget = %v, want 7", p)
+	}
+	// Draining older minutes keeps open minute t0 (so entity stays until drained).
+	_ = r.Drain(t0, false)
+	if _, ok := (*r.entMap.Load())["ephemeral"]; !ok {
+		t.Fatal("ephemeral was pruned while open minute bucket remained")
+	}
+	// Draining all collects the 7 messages AND prunes ephemeral from entMap.
+	samples := r.Drain(t0.Add(time.Minute), true)
+	var sum int64
+	for _, s := range samples {
+		if s.Entity == "ephemeral" && s.Name == IncomingMessages {
+			sum += s.Value
+		}
+	}
+	if sum != 7 {
+		t.Fatalf("drained sum = %d, want 7", sum)
+	}
+	if _, ok := (*r.entMap.Load())["ephemeral"]; ok {
+		t.Error("ephemeral was not pruned from entMap after Drain")
+	}
+	// Recreating the same entity name works cleanly.
+	r.Entity("ephemeral").Add(t0, IncomingMessages, 2, nil)
+	if p := r.Pending("ephemeral"); len(p) != 1 || p[0].Value != 2 {
+		t.Fatalf("recreated Pending = %v, want 2", p)
+	}
+}

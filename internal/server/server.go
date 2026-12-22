@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/metric"
+
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqpsb"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/auth"
@@ -190,6 +192,8 @@ type Server struct {
 	closing   bool
 	err       error
 	started   time.Time
+
+	gaugeRegs []metric.Registration
 }
 
 // New opens the stores, creates the declared entities and prepares the
@@ -296,9 +300,6 @@ func (s *Server) Start() error {
 	if s.opts.Addr == "" && s.opts.AMQPAddr == "" && s.opts.HTTPAddr == "" {
 		return errors.New("server: no address to listen on")
 	}
-	if telemetry.Enabled() {
-		s.registerGauges()
-	}
 	cert := s.opts.TLSCertificate
 	if cert == nil {
 		c, err := selfSignedCertificate(s.opts.TLSHosts)
@@ -329,6 +330,9 @@ func (s *Server) Start() error {
 			return fmt.Errorf("server: listen on %s: %w", l.addr, err)
 		}
 		*l.ln = ln
+	}
+	if telemetry.Enabled() {
+		s.registerGauges()
 	}
 
 	s.httpLn = newConnListener(s.HTTPAddr())
@@ -635,12 +639,17 @@ func (s *Server) Close() error {
 	err = errors.Join(err, s.amqp.Close())
 	s.serveWG.Wait()
 	s.connWG.Wait()
+	s.unregisterGauges()
 	s.mu.Lock()
 	s.stopGeo()
+	nss := make([]*Namespace, 0, len(s.namespaces))
 	for _, ns := range s.namespaces {
-		err = errors.Join(err, ns.close())
+		nss = append(nss, ns)
 	}
 	s.mu.Unlock()
+	for _, ns := range nss {
+		err = errors.Join(err, ns.close())
+	}
 	return errors.Join(err, s.err)
 }
 

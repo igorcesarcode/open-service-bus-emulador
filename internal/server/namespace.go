@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/admin"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp"
@@ -68,7 +69,9 @@ type Namespace struct {
 	dbPath string
 	opts   NamespaceOptions
 
-	geoRep *geoReplication
+	geoOpMu  sync.Mutex
+	geoRepMu sync.Mutex
+	geoRep   *geoReplication
 }
 
 func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath string) (*Namespace, error) {
@@ -87,7 +90,7 @@ func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath s
 		st.Close()
 		return nil, err
 	}
-	n.auth, err = auth.New(ctx, st, auth.Options{Mode: s.opts.Auth, DisableLocalAuth: no.DisableLocalAuth || s.opts.DisableLocalAuth, Entra: s.entra})
+	n.auth, err = auth.New(ctx, st, auth.Options{Mode: s.opts.Auth, DisableLocalAuth: no.DisableLocalAuth, Entra: s.entra})
 	if err != nil {
 		return fail(err)
 	}
@@ -129,7 +132,7 @@ func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath s
 		}
 		n.portal = portal.NewHandler(po)
 	}
-	n.mux = s.withWebSocketTrailingSlash(n.httpMux())
+	n.mux = n.httpMux()
 	if err := n.declare(broker.WithActor(ctx, "config")); err != nil {
 		return fail(err)
 	}
@@ -143,9 +146,15 @@ func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath s
 
 func (n *Namespace) close() error {
 	var err error
-	if n.geoRep != nil {
-		err = n.geoRep.close()
+	n.geoOpMu.Lock()
+	n.geoRepMu.Lock()
+	g := n.geoRep
+	n.geoRep = nil
+	n.geoRepMu.Unlock()
+	if g != nil {
+		err = g.close()
 	}
+	n.geoOpMu.Unlock()
 	return errors.Join(err, n.broker.Close(), n.store.Get().Close())
 }
 

@@ -79,8 +79,12 @@ func (d *Delivery) Message() (*frames.Message, error) {
 }
 
 // OutboundMessage is one message submitted to SenderLink.SendBatch.
+// When Tail is non-empty, the wire payload is Payload followed by Tail,
+// written directly to the transport buffer without copying them into a
+// single contiguous slice.
 type OutboundMessage struct {
 	Payload []byte
+	Tail    []byte
 	Opts    SendOptions
 }
 

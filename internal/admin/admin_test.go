@@ -384,3 +384,25 @@ func TestSupplementaryAuthorizationForForwarding(t *testing.T) {
 		t.Errorf("stored forward targets (-want +got):\n%s", diff)
 	}
 }
+
+func TestNamespaceInfoIPv6Host(t *testing.T) {
+	h, _, _ := newTestHandler(t, auth.ModeNone)
+	h.Namespace = "" // exercise fallback to req.r.Host
+
+	for _, tc := range []struct {
+		host string
+		want string
+	}{
+		{"[::1]:5672", "<Name>::1</Name>"},
+		{"[::1]", "<Name>::1</Name>"},
+		{"localhost:5672", "<Name>localhost</Name>"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/$namespaceinfo?api-version=2024-05", nil)
+		req.Host = tc.host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Errorf("Host=%q: status=%d body=%s (want %s)", tc.host, rec.Code, rec.Body.String(), tc.want)
+		}
+	}
+}

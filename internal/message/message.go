@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	randv2 "math/rand/v2"
 	"strconv"
 	"strings"
@@ -279,8 +280,11 @@ func CustomValue(typ, v string) (any, error) {
 func ParseTTL(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if n, err := strconv.ParseFloat(s, 64); err == nil {
-		if n <= 0 {
+		if math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
 			return 0, fmt.Errorf("must be positive")
+		}
+		if n > float64(math.MaxInt64)/float64(time.Second) {
+			return time.Duration(math.MaxInt64), nil
 		}
 		return time.Duration(n * float64(time.Second)), nil
 	}

@@ -549,3 +549,141 @@ func TestRoleParsing(t *testing.T) {
 		t.Error("an assignment with a non-Service Bus role was accepted")
 	}
 }
+
+func TestJWKSNonBlockingCacheHitAndFailedRefreshRateLimit(t *testing.T) {
+	dev, err := NewDevIssuer("https://issuer.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksBody := dev.JWKS()
+
+	var (
+		fetches     atomic.Int32
+		blockNext   atomic.Bool
+		failNext    atomic.Bool
+		inFlight    = make(chan struct{}, 1)
+		releaseHTTP = make(chan struct{})
+	)
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			fetches.Add(1)
+			if blockNext.Load() {
+				select {
+				case inFlight <- struct{}{}:
+				default:
+				}
+				<-releaseHTTP
+			}
+			if failNext.Load() {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Body:       http.NoBody,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Body:       io.NopCloser(strings.NewReader(string(jwksBody))),
+			}, nil
+		}),
+	}
+	now := time.Now()
+	entra := newJWKS("https://issuer.test", "http://jwks.local/keys", client, 10*time.Minute, 30*time.Second, func() time.Time { return now })
+
+	// 1. Prime cache with a valid token.
+	goodTok, _, err := dev.Token("alice", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := entra.validate(context.Background(), goodTok, now); err != nil {
+		t.Fatalf("initial validate() error: %v", err)
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("initial fetches = %d, want 1", fetches.Load())
+	}
+
+	// 2. Start a slow failing refresh triggered by an unknown kid.
+	otherDev, _ := NewDevIssuer("https://issuer.test")
+	otherDev.kid = "unknown-kid"
+	badKidTok, _, _ := otherDev.Token("bob", time.Hour)
+
+	blockNext.Store(true)
+	failNext.Store(true)
+	refreshDone := make(chan error, 1)
+	go func() {
+		_, _, err := entra.validate(context.Background(), badKidTok, now)
+		refreshDone <- err
+	}()
+	<-inFlight
+
+	// 3. While refresh is blocked on network I/O, valid cached-key JWT checks MUST NOT block!
+	hitDone := make(chan error, 1)
+	go func() {
+		_, _, err := entra.validate(context.Background(), goodTok, now)
+		hitDone <- err
+	}()
+	select {
+	case err := <-hitDone:
+		if err != nil {
+			t.Fatalf("cached-key validate failed during blocked refresh: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(releaseHTTP)
+		t.Fatal("cached-key validate blocked on in-flight JWKS HTTP refresh")
+	}
+
+	// Unblock failing refresh.
+	blockNext.Store(false)
+	close(releaseHTTP)
+	if err := <-refreshDone; err == nil {
+		t.Fatal("unknown-kid validate succeeded during 503 refresh")
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("fetches after first failed refresh = %d, want 2", fetches.Load())
+	}
+
+	// 4. Immediately retrying another unknown-kid token must be rate-limited (no 3rd HTTP fetch!).
+	if _, _, err := entra.validate(context.Background(), badKidTok, now); err == nil {
+		t.Fatal("second unknown-kid validate unexpectedly succeeded")
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("fetches = %d, want 2 (failed refresh was not rate-limited!)", fetches.Load())
+	}
+}
+
+func TestAuthHeaderCaseInsensitiveAndWhitespaceTrimmed(t *testing.T) {
+	ctx := context.Background()
+	dev, err := NewDevIssuer("https://issuer.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, store.Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c := &clock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	dev.now = c.Now
+	a, err := New(ctx, st, Options{Mode: ModeFull, Entra: dev.Entra(), Now: c.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Declare(ctx, Policy{Name: "p", Rights: Send, PrimaryKey: "secret-key"}); err != nil {
+		t.Fatal(err)
+	}
+
+	jwtTok, _, _ := dev.Token("oid-1", time.Hour)
+	for _, hdr := range []string{"bearer " + jwtTok, "  BEARER   " + jwtTok} {
+		if claims, err := a.Authenticate(ctx, "", "", hdr); err != nil || claims.Principal != "oid-1" {
+			t.Errorf("Authenticate(%q) = %+v, %v; want oid-1", hdr, claims, err)
+		}
+	}
+
+	sasTok := SASToken("sb://host/q", "p", "secret-key", c.Now().Add(time.Hour))
+	for _, hdr := range []string{"  " + sasTok, "  " + strings.Replace(sasTok, "SharedAccessSignature", "sharedaccesssignature", 1)} {
+		if claims, err := a.Authenticate(ctx, "", "sb://host/q", hdr); err != nil || claims.Principal != "p" {
+			t.Errorf("Authenticate(%q) = %+v, %v; want principal p", hdr, claims, err)
+		}
+	}
+}

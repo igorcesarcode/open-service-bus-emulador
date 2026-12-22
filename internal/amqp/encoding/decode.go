@@ -21,11 +21,16 @@ func Unmarshal(data []byte) (any, error) {
 	return v, nil
 }
 
+// maxDecodeDepth bounds recursive decoding of described types, lists, maps, and
+// arrays so crafted payloads cannot trigger a stack overflow.
+const maxDecodeDepth = 64
+
 // Reader decodes consecutive AMQP values from a byte slice.
 // Decoded []byte values alias the input.
 type Reader struct {
-	buf []byte
-	off int
+	buf   []byte
+	off   int
+	depth int
 }
 
 // NewReader returns a Reader that decodes data.
@@ -80,10 +85,16 @@ func (r *Reader) Skip() error {
 		return err
 	}
 	if code == codeDescribed {
-		if err := r.Skip(); err != nil {
-			return err
+		if r.depth >= maxDecodeDepth {
+			return r.errorf("maximum nesting depth %d exceeded", maxDecodeDepth)
 		}
-		return r.Skip()
+		r.depth++
+		err = r.Skip()
+		if err == nil {
+			err = r.Skip()
+		}
+		r.depth--
+		return err
 	}
 	return r.skipValue(code)
 }
@@ -235,6 +246,27 @@ func (r *Reader) ReadMapSection() (Map, error) {
 			return nil, err
 		}
 		return r.readMap(size, count)
+	default:
+		return nil, r.errorf("expected map or null, got format code 0x%02x", code)
+	}
+}
+
+// ReadMapSectionInto reads a map section body into dst[:0], reusing dst's
+// backing array when its capacity suffices. AMQP null returns dst[:0].
+func (r *Reader) ReadMapSectionInto(dst Map) (Map, error) {
+	code, err := r.byte()
+	if err != nil {
+		return nil, err
+	}
+	switch code {
+	case codeNull:
+		return dst[:0], nil
+	case codeMap8, codeMap32:
+		size, count, err := r.compoundHeader(code == codeMap8, true)
+		if err != nil {
+			return nil, err
+		}
+		return r.readMapInto(dst[:0], size, count)
 	default:
 		return nil, r.errorf("expected map or null, got format code 0x%02x", code)
 	}
@@ -483,11 +515,17 @@ func (r *Reader) Read() (any, error) {
 		return nil, err
 	}
 	if code == codeDescribed {
+		if r.depth >= maxDecodeDepth {
+			return nil, r.errorf("maximum nesting depth %d exceeded", maxDecodeDepth)
+		}
+		r.depth++
 		desc, err := r.Read()
 		if err != nil {
+			r.depth--
 			return nil, err
 		}
 		val, err := r.Read()
+		r.depth--
 		if err != nil {
 			return nil, err
 		}
@@ -698,11 +736,14 @@ func (r *Reader) compoundHeader(small, boundCount bool) (size, count int, err er
 
 // sub returns a value Reader over the next size bytes and advances past them.
 func (r *Reader) sub(size int) (Reader, error) {
+	if r.depth >= maxDecodeDepth {
+		return Reader{}, r.errorf("maximum nesting depth %d exceeded", maxDecodeDepth)
+	}
 	b, err := r.next(size)
 	if err != nil {
 		return Reader{}, err
 	}
-	return Reader{buf: r.buf[:r.off], off: r.off - len(b)}, nil
+	return Reader{buf: r.buf[:r.off], off: r.off - len(b), depth: r.depth + 1}, nil
 }
 
 func (r *Reader) readList(size, count int) ([]any, error) {
@@ -725,6 +766,10 @@ func (r *Reader) readList(size, count int) ([]any, error) {
 }
 
 func (r *Reader) readMap(size, count int) (Map, error) {
+	return r.readMapInto(nil, size, count)
+}
+
+func (r *Reader) readMapInto(dst Map, size, count int) (Map, error) {
 	if count%2 != 0 {
 		return nil, r.errorf("map has odd element count %d", count)
 	}
@@ -732,8 +777,14 @@ func (r *Reader) readMap(size, count int) (Map, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := make(Map, 0, count/2)
-	for range count / 2 {
+	pairs := count / 2
+	var m Map
+	if dst != nil && cap(dst) >= pairs {
+		m = dst[:0]
+	} else {
+		m = make(Map, 0, pairs)
+	}
+	for range pairs {
 		k, err := s.Read()
 		if err != nil {
 			return nil, err

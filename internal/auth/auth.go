@@ -419,12 +419,17 @@ func (a *Authority) Authenticate(ctx context.Context, tokenType, audience string
 	if b, ok := token.([]byte); ok {
 		s = string(b)
 	}
+	s = strings.TrimSpace(s)
+	hasBearer := len(s) >= len("Bearer ") && strings.EqualFold(s[:len("Bearer ")], "Bearer ")
 	switch {
-	case strings.EqualFold(tokenType, "jwt") || strings.HasPrefix(s, "Bearer "):
+	case strings.EqualFold(tokenType, "jwt") || hasBearer:
 		if a.opts.Mode != ModeFull || a.opts.Entra == nil {
 			return nil, fmt.Errorf("%w: Entra ID tokens are not accepted; start with -auth full", ErrInvalidToken)
 		}
-		return a.authenticateJWT(ctx, strings.TrimPrefix(s, "Bearer "))
+		if hasBearer {
+			s = strings.TrimSpace(s[len("Bearer "):])
+		}
+		return a.authenticateJWT(ctx, s)
 	}
 	if !a.LocalAuthEnabled() {
 		return nil, ErrLocalAuthOff
@@ -500,6 +505,7 @@ func ancestors(path string) []string {
 // parseSASParams parses the key=value pairs of a SharedAccessSignature token
 // while preserving the raw wire-encoded sr value for HMAC verification.
 func parseSASParams(token string) (rawSR, sr, sig, se, skn string, err error) {
+	token = strings.TrimSpace(token)
 	const prefix = "SharedAccessSignature"
 	if len(token) >= len(prefix) && strings.EqualFold(token[:len(prefix)], prefix) {
 		token = token[len(prefix):]

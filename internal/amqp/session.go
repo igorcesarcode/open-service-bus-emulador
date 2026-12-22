@@ -3,10 +3,27 @@ package amqp
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/frames"
 )
+
+// remainingCredit computes peerCount + grant - localCount using RFC 1982
+// signed 32-bit modular arithmetic for the in-flight delta (localCount -
+// peerCount), clamping underflow to 0 while still supporting large grants up
+// to math.MaxUint32.
+func remainingCredit(peerCount, grant, localCount uint32) uint32 {
+	inFlight := int64(int32(localCount - peerCount))
+	rem := int64(grant) - inFlight
+	if rem <= 0 {
+		return 0
+	}
+	if rem > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(rem)
+}
 
 // Session is one AMQP session. Its state is owned by the connection's frame
 // loop, except for the sender lookup table, which is guarded by mu.
@@ -116,6 +133,9 @@ func (s *Session) ReplyDispositions(replies []SettlementReply) {
 	}
 	cp := append([]SettlementReply(nil), replies...)
 	s.conn.postNonBlocking(func() {
+		if s.conn.sessionsOut[s.outChannel] != s {
+			return
+		}
 		if err := s.writeDispositionReplies(cp); err != nil {
 			s.conn.shutdown(NewError(CondInternalError, err.Error()))
 		}
@@ -237,16 +257,14 @@ func (s *Session) unregister(e linkEndpoint) {
 				delete(s.unsettledOut, id)
 			}
 		}
-		if sl.target != nil {
-			s.mu.Lock()
-			if s.byTarget[sl.target.Address] == sl {
-				delete(s.byTarget, sl.target.Address)
-			}
-			if s.byName[sl.name] == sl {
-				delete(s.byName, sl.name)
-			}
-			s.mu.Unlock()
+		s.mu.Lock()
+		if sl.target != nil && s.byTarget[sl.target.Address] == sl {
+			delete(s.byTarget, sl.target.Address)
 		}
+		if s.byName[sl.name] == sl {
+			delete(s.byName, sl.name)
+		}
+		s.mu.Unlock()
 	}
 	l.cancel()
 }
@@ -379,7 +397,7 @@ func (s *Session) handleFlow(f *frames.Flow) error {
 	if f.NextIncomingID != nil {
 		nextIncoming = *f.NextIncomingID
 	}
-	s.remoteIncomingWindow = nextIncoming + f.IncomingWindow - s.nextOutgoingID
+	s.remoteIncomingWindow = remainingCredit(nextIncoming, f.IncomingWindow, s.nextOutgoingID)
 	s.maxRemoteWindow = max(s.maxRemoteWindow, f.IncomingWindow)
 
 	if f.Handle == nil {
@@ -512,15 +530,16 @@ func (s *Session) handleDisposition(d *frames.Disposition) error {
 
 	for id := d.First; ; id++ {
 		if o, ok := s.unsettledOut[id]; ok {
-			// Retain unsettled entry across transactional dispositions so that
-			// if the transaction rolls back (or enlistment is rejected), a
-			// subsequent disposition for id still finds the delivery. Callers
-			// retire committed deliveries via Session.RetireDelivery /
-			// RetireDeliveries, or on link detach.
-			if !isTxn {
+			hasBatch := o.link != nil && o.link.OnSettleBatch != nil
+			// Retain unsettled entry across transactional dispositions only
+			// when OnSettleBatch is set so that if the transaction rolls back
+			// (or enlistment is rejected), a subsequent disposition for id
+			// still finds the delivery. Callers retire committed deliveries
+			// via Session.RetireDelivery / RetireDeliveries, or on link detach.
+			if !isTxn || !hasBatch {
 				delete(s.unsettledOut, id)
 			}
-			if o.link != nil && o.link.OnSettleBatch != nil {
+			if hasBatch {
 				if batchLink != nil && batchLink != o.link {
 					flushBatch()
 				}
@@ -563,6 +582,9 @@ func (s *Session) settleOutgoingSingle(id uint32, o *outgoing, d *frames.Disposi
 	o.onSettle(d.State, func(final frames.DeliveryState) {
 		once.Do(func() {
 			s.conn.postNonBlocking(func() {
+				if s.conn.sessionsOut[s.outChannel] != s {
+					return
+				}
 				if err := s.write(&frames.Disposition{Role: frames.RoleSender, First: id, Settled: true, State: final}, nil); err != nil {
 					s.conn.shutdown(NewError(CondInternalError, err.Error()))
 				}

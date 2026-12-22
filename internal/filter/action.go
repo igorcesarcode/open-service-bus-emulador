@@ -9,7 +9,6 @@ import (
 type SQLAction struct {
 	stmts      []statement
 	text       string
-	params     Values
 	normParams map[string]any
 }
 
@@ -17,7 +16,6 @@ type SQLAction struct {
 // params.
 func (a *SQLAction) WithParameters(params Values) *SQLAction {
 	c := *a
-	c.params = params
 	c.normParams = normalizeParams(params)
 	return &c
 }

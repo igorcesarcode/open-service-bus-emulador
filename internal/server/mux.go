@@ -1,13 +1,13 @@
 package server
 
 import (
-	"bufio"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"io"
 	"math/big"
 	"net"
 	"sync"
@@ -29,22 +29,37 @@ const (
 
 // sniff peeks at the first byte of c: AMQP connections start with "AMQP",
 // TLS ones with a handshake record (0x16), and anything else is taken as
-// HTTP.
+// HTTP. It reads directly into a small inline buffer (avoiding a 4KB
+// bufio.Reader allocation per connection) and preserves any sticky error
+// returned alongside initial bytes.
 func sniff(c net.Conn) (net.Conn, protocol, error) {
-	br := bufio.NewReader(c)
+	var (
+		buf [64]byte
+		n   int
+		err error
+	)
 	c.SetReadDeadline(time.Now().Add(sniffTimeout))
-	b, err := br.Peek(1)
+	for range 16 {
+		n, err = c.Read(buf[:])
+		if n > 0 || err != nil {
+			break
+		}
+	}
 	c.SetReadDeadline(time.Time{})
-	if err != nil {
+	if n == 0 {
+		if err == nil {
+			err = io.EOF
+		}
 		return nil, 0, err
 	}
+	pc := peekedConn{Conn: c, peekBuf: buf, peekLen: n, peekErr: err}
 	var wrapped net.Conn
 	if tc, ok := c.(tlsConnectionStater); ok {
-		wrapped = &peekedTLSConn{peekedConn: peekedConn{Conn: c, r: br}, tls: tc}
+		wrapped = &peekedTLSConn{peekedConn: pc, tls: tc}
 	} else {
-		wrapped = &peekedConn{Conn: c, r: br}
+		wrapped = &pc
 	}
-	switch b[0] {
+	switch buf[0] {
 	case 'A':
 		return wrapped, protoAMQP, nil
 	case 0x16:
@@ -58,22 +73,33 @@ type tlsConnectionStater interface {
 }
 
 // peekedConn is a connection whose first bytes were buffered by sniff. Once
-// the buffered bytes are drained, r is cleared so subsequent reads go straight
-// to the underlying net.Conn without extra buffering.
+// the buffered bytes and any sticky initial read error are delivered,
+// subsequent reads go straight to the underlying net.Conn.
 type peekedConn struct {
 	net.Conn
-	r *bufio.Reader
+	peekBuf [64]byte
+	peekOff int
+	peekLen int
+	peekErr error
 }
 
 func (c *peekedConn) Read(p []byte) (int, error) {
-	if c.r == nil {
-		return c.Conn.Read(p)
+	if c.peekOff < c.peekLen {
+		n := copy(p, c.peekBuf[c.peekOff:c.peekLen])
+		c.peekOff += n
+		if c.peekOff == c.peekLen {
+			err := c.peekErr
+			c.peekErr = nil
+			return n, err
+		}
+		return n, nil
 	}
-	n, err := c.r.Read(p)
-	if c.r.Buffered() == 0 {
-		c.r = nil
+	if c.peekErr != nil {
+		err := c.peekErr
+		c.peekErr = nil
+		return 0, err
 	}
-	return n, err
+	return c.Conn.Read(p)
 }
 
 // peekedTLSConn wraps a TLS connection whose first bytes were buffered by

@@ -484,9 +484,27 @@ func TestSenderLinkOnSettleBatchAndReplyDispositions(t *testing.T) {
 
 func TestCompatNonTerminalReceivedAndTransactionalRollback(t *testing.T) {
 	senders := make(chan *amqp.SenderLink, 1)
+	dEvents := make(chan amqp.SettlementEvent, 8)
 	srv := &amqp.Server{
 		Handler: &customHandler{
 			attachSender: func(ctx context.Context, l *amqp.SenderLink) error {
+				l.OnSettleBatch = func(events []amqp.SettlementEvent) {
+					replies := make([]amqp.SettlementReply, 0, len(events))
+					for _, ev := range events {
+						dEvents <- ev
+						if !ev.Settled {
+							_, isTxn := ev.State.(*frames.TransactionalState)
+							replies = append(replies, amqp.SettlementReply{
+								DeliveryID: ev.DeliveryID,
+								State:      ev.State,
+								Unsettled:  isTxn,
+							})
+						}
+					}
+					if len(replies) > 0 {
+						l.ReplyDispositions(replies)
+					}
+				}
 				senders <- l
 				return nil
 			},
@@ -515,16 +533,8 @@ func TestCompatNonTerminalReceivedAndTransactionalRollback(t *testing.T) {
 	payload, _ := frames.MarshalMessage(&frames.Message{Data: [][]byte{[]byte("m")}})
 
 	// Delivery 0: non-terminal *frames.Received must NOT settle or delete
-	// unsettledOut[0]; subsequent *frames.Accepted MUST invoke OnSettle.
-	d0States := make(chan frames.DeliveryState, 2)
-	go func() {
-		_ = link.Send(context.Background(), payload, amqp.SendOptions{
-			OnSettle: func(s frames.DeliveryState, settle func(frames.DeliveryState)) {
-				d0States <- s
-				settle(s)
-			},
-		})
-	}()
+	// unsettledOut[0]; subsequent *frames.Accepted MUST invoke OnSettleBatch.
+	go func() { _ = link.Send(context.Background(), payload, amqp.SendOptions{}) }()
 	if _, ok := pc.readFrame().Body.(*frames.Transfer); !ok {
 		t.Fatal("expected Transfer 0")
 	}
@@ -535,23 +545,15 @@ func TestCompatNonTerminalReceivedAndTransactionalRollback(t *testing.T) {
 
 	// Immediately follow with Delivery 1 send so we verify no Settled:true
 	// disposition was emitted for Delivery 0 before Transfer 1 arrives.
-	d1States := make(chan frames.DeliveryState, 4)
-	go func() {
-		_ = link.Send(context.Background(), payload, amqp.SendOptions{
-			OnSettle: func(s frames.DeliveryState, settle func(frames.DeliveryState)) {
-				d1States <- s
-				settle(s)
-			},
-		})
-	}()
+	go func() { _ = link.Send(context.Background(), payload, amqp.SendOptions{}) }()
 	if f := pc.readFrame(); f.Body == nil {
 		t.Fatal("expected Transfer 1")
 	} else if _, ok := f.Body.(*frames.Transfer); !ok {
 		t.Fatalf("got %T after non-terminal Received, expected Transfer 1 (no Disposition)", f.Body)
 	}
 	select {
-	case st := <-d0States:
-		t.Fatalf("OnSettle unexpectedly fired for non-terminal state %T", st)
+	case ev := <-dEvents:
+		t.Fatalf("OnSettleBatch unexpectedly fired for non-terminal state %T", ev.State)
 	default:
 	}
 
@@ -559,8 +561,8 @@ func TestCompatNonTerminalReceivedAndTransactionalRollback(t *testing.T) {
 	pc.writeFrame(frames.TypeAMQP, 0, &frames.Disposition{
 		Role: frames.RoleReceiver, First: 0, Settled: false, State: &frames.Accepted{},
 	}, nil)
-	if st := <-d0States; st == nil {
-		t.Fatal("missing Accepted state for delivery 0")
+	if ev := <-dEvents; ev.DeliveryID != 0 || ev.State == nil {
+		t.Fatalf("missing Accepted event for delivery 0: %+v", ev)
 	}
 	if f := pc.readFrame(); f.Body == nil {
 		t.Fatal("expected settled Disposition reply for delivery 0")
@@ -569,26 +571,31 @@ func TestCompatNonTerminalReceivedAndTransactionalRollback(t *testing.T) {
 	}
 
 	// Delivery 1: TransactionalState keeps unsettledOut[1] recoverable after
-	// rollback so a second disposition (Accepted) still invokes OnSettle.
+	// rollback when OnSettleBatch is set so a second disposition (Accepted)
+	// still invokes OnSettleBatch.
 	pc.writeFrame(frames.TypeAMQP, 0, &frames.Disposition{
 		Role: frames.RoleReceiver, First: 1, Settled: false,
 		State: &frames.TransactionalState{TxnID: []byte("tx1"), Outcome: &frames.Accepted{}},
 	}, nil)
-	if _, ok := (<-d1States).(*frames.TransactionalState); !ok {
-		t.Fatal("expected TransactionalState on delivery 1")
+	if ev := <-dEvents; ev.DeliveryID != 1 {
+		t.Fatalf("expected event for delivery 1, got %+v", ev)
+	} else if _, ok := ev.State.(*frames.TransactionalState); !ok {
+		t.Fatalf("expected TransactionalState on delivery 1, got %T", ev.State)
 	}
 	if f := pc.readFrame(); f.Body == nil {
 		t.Fatal("expected Disposition reply for txn delivery 1")
-	} else if d, ok := f.Body.(*frames.Disposition); !ok || d.First != 1 {
-		t.Fatalf("got %#v, want Disposition for 1", f.Body)
+	} else if d, ok := f.Body.(*frames.Disposition); !ok || d.First != 1 || d.Settled {
+		t.Fatalf("got %#v, want unsettled Disposition for 1", f.Body)
 	}
 
 	// After rollback, peer sends non-transactional Accepted for delivery 1.
 	pc.writeFrame(frames.TypeAMQP, 0, &frames.Disposition{
 		Role: frames.RoleReceiver, First: 1, Settled: false, State: &frames.Accepted{},
 	}, nil)
-	if _, ok := (<-d1States).(*frames.Accepted); !ok {
-		t.Fatal("expected post-rollback Accepted on delivery 1")
+	if ev := <-dEvents; ev.DeliveryID != 1 {
+		t.Fatalf("expected post-rollback event for delivery 1, got %+v", ev)
+	} else if _, ok := ev.State.(*frames.Accepted); !ok {
+		t.Fatalf("expected post-rollback Accepted on delivery 1, got %T", ev.State)
 	}
 	if f := pc.readFrame(); f.Body == nil {
 		t.Fatal("expected Disposition reply for post-rollback delivery 1")
@@ -597,16 +604,8 @@ func TestCompatNonTerminalReceivedAndTransactionalRollback(t *testing.T) {
 	}
 
 	// Delivery 2: transactional disposition followed by RetireDelivery (commit)
-	// prevents duplicate later dispositions from firing OnSettle.
-	d2States := make(chan frames.DeliveryState, 2)
-	go func() {
-		_ = link.Send(context.Background(), payload, amqp.SendOptions{
-			OnSettle: func(s frames.DeliveryState, settle func(frames.DeliveryState)) {
-				d2States <- s
-				settle(s)
-			},
-		})
-	}()
+	// prevents duplicate later dispositions from firing OnSettleBatch.
+	go func() { _ = link.Send(context.Background(), payload, amqp.SendOptions{}) }()
 	if _, ok := pc.readFrame().Body.(*frames.Transfer); !ok {
 		t.Fatal("expected Transfer 2")
 	}
@@ -614,7 +613,7 @@ func TestCompatNonTerminalReceivedAndTransactionalRollback(t *testing.T) {
 		Role: frames.RoleReceiver, First: 2, Settled: false,
 		State: &frames.TransactionalState{TxnID: []byte("tx2"), Outcome: &frames.Accepted{}},
 	}, nil)
-	<-d2States
+	<-dEvents
 	pc.readFrame()
 	link.Session().RetireDelivery(2)
 
@@ -631,8 +630,8 @@ func TestCompatNonTerminalReceivedAndTransactionalRollback(t *testing.T) {
 		t.Fatalf("got %T for retired delivery, expected Echo Flow", f.Body)
 	}
 	select {
-	case st := <-d2States:
-		t.Fatalf("retired delivery 2 unexpectedly invoked OnSettle with %T", st)
+	case ev := <-dEvents:
+		t.Fatalf("retired delivery 2 unexpectedly invoked OnSettleBatch with %T", ev.State)
 	default:
 	}
 }

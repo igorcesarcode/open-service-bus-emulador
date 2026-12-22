@@ -46,8 +46,8 @@ func TestPeekedConnBypassesBufferOnceDrained(t *testing.T) {
 	if string(buf) != "AMQP" {
 		t.Fatalf("first read = %q, want AMQP", buf)
 	}
-	if pc.r != nil {
-		t.Error("peekedConn.r was not cleared after draining buffered bytes")
+	if pc.peekOff != pc.peekLen || pc.peekErr != nil {
+		t.Errorf("peekedConn buffer not drained: off=%d len=%d err=%v", pc.peekOff, pc.peekLen, pc.peekErr)
 	}
 
 	rest := make([]byte, len("rest-payload"))

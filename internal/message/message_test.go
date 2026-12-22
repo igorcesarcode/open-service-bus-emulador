@@ -54,6 +54,11 @@ func TestBuildErrors(t *testing.T) {
 	for name, s := range map[string]Spec{
 		"ttl":       {TTL: "soon"},
 		"zero ttl":  {TTL: "0"},
+		"neg ttl":   {TTL: "-10"},
+		"nan ttl":   {TTL: "NaN"},
+		"inf ttl":   {TTL: "Inf"},
+		"+inf ttl":  {TTL: "+Inf"},
+		"-inf ttl":  {TTL: "-Inf"},
 		"scheduled": {Scheduled: "tomorrow"},
 		"type":      {Custom: []Prop{{"k", "complex", "v"}}},
 		"value":     {Custom: []Prop{{"k", "long", "many"}}},
