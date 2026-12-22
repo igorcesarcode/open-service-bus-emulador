@@ -1027,8 +1027,8 @@ func TestManagementCompatErrorConditionsSessionFallbackScheduleWrapperTxnRulesAn
 		t.Helper()
 		code, _ := resp.ApplicationProperties.Get("statusCode")
 		cond, _ := resp.ApplicationProperties.Get("errorCondition")
-		if code != wantCode || cond != string(wantCond) {
-			t.Errorf("%s: statusCode=%v errorCondition=%v, want %d / %q", name, code, cond, wantCode, wantCond)
+		if code != wantCode || cond != wantCond {
+			t.Errorf("%s: statusCode=%v errorCondition=%#v (%T), want %d / %#v", name, code, cond, cond, wantCode, wantCond)
 		}
 	}
 
@@ -1061,6 +1061,12 @@ func TestManagementCompatErrorConditionsSessionFallbackScheduleWrapperTxnRulesAn
 		{Key: "rule-name", Value: "missing-rule"},
 	}, nil)
 	checkErr("rule-not-found", r, statusNotFound, amqp.CondNotFound)
+
+	r, _ = pc.mgmtRPC(subMgmt, subReply, "com.microsoft:add-rule", nil, encoding.Map{
+		{Key: "rule-name", Value: "$Default"},
+		{Key: "rule-description", Value: encoding.Map{}},
+	}, nil)
+	checkErr("rule-already-exists", r, statusConflict, condEntityExists)
 
 	r, _ = pc.mgmtRPC(qMgmt, qReply, "com.microsoft:batch-delete-messages", nil, encoding.Map{}, nil)
 	checkErr("bad-request", r, statusBadRequest, amqp.CondInvalidField)
@@ -1485,8 +1491,8 @@ func TestSASLPlainAuthAndManagementAttachSenderAuthz(t *testing.T) {
 	if code, _ := resp.ApplicationProperties.Get("statusCode"); code != statusUnauthorized {
 		t.Errorf("peek statusCode = %v, want 401", code)
 	}
-	if cond, _ := resp.ApplicationProperties.Get("errorCondition"); cond != string(amqp.CondUnauthorizedAccess) {
-		t.Errorf("peek errorCondition = %v, want %q", cond, amqp.CondUnauthorizedAccess)
+	if cond, _ := resp.ApplicationProperties.Get("errorCondition"); cond != amqp.CondUnauthorizedAccess {
+		t.Errorf("peek errorCondition = %#v (%T), want %#v", cond, cond, amqp.CondUnauthorizedAccess)
 	}
 
 	// 4. Root namespace policy via SASL PLAIN has full access, and SAS token password works too.

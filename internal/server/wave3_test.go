@@ -347,3 +347,120 @@ func TestWave3DisableLocalAuthScopedPerNamespace(t *testing.T) {
 	// Also verify store.Memory default works cleanly.
 	_ = store.Memory
 }
+
+// Regression test: forced promotion with Delay > 0 must drop pending changes
+// (LostChanges > 0) and never apply them to the replica even when g.run() is
+// actively woken during promotion.
+func TestWave3ForcedPromotionDropsPendingNeverFlushes(t *testing.T) {
+	ctx := context.Background()
+	srv, err := New(ctx, Options{
+		Namespace: "primary",
+		Queues:    []Queue{{Name: "q"}},
+		GeoReplication: &GeoReplication{
+			Synchronous: false,
+			Delay:       2 * time.Second,
+			MaxLag:      time.Hour,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	sendN := func(prefix string, n int) {
+		t.Helper()
+		for i := range n {
+			id := fmt.Sprintf("%s-%d", prefix, i)
+			if _, err := srv.Broker().Send(ctx, "q", []broker.IncomingMessage{{
+				MessageID: id,
+				Payload:   []byte(id),
+			}}); err != nil {
+				t.Fatalf("Send(%s): %v", id, err)
+			}
+		}
+	}
+
+	// 1. Direct guard check: while dropping is set, g.apply() must not apply or pop pending items.
+	sendN("guard", 3)
+	g := srv.def.geoReplication()
+	if st := g.status(); st.LagCount != 3 {
+		t.Fatalf("LagCount before dropping check = %d, want 3", st.LagCount)
+	}
+	g.mu.Lock()
+	g.dropping = true
+	g.mu.Unlock()
+	g.apply()
+	if st := g.status(); st.LagCount != 3 {
+		t.Fatalf("g.apply() mutated pending while dropping=true: LagCount = %d, want 3", st.LagCount)
+	}
+	g.mu.Lock()
+	g.dropping = false
+	g.mu.Unlock()
+
+	// 2. Repeated forced promotions while a goroutine continuously pokes g.wake
+	//    so g.run() stays awake across oldPrimary.Write() and the store swap.
+	for round := range 5 {
+		if round > 0 {
+			sendN(fmt.Sprintf("drop-r%d", round), 3)
+		}
+		if st := srv.def.GeoReplicationStatus(); st.LagCount != 3 {
+			t.Fatalf("round %d: LagCount before forced promotion = %d, want 3", round, st.LagCount)
+		}
+
+		stopWake := make(chan struct{})
+		var wakeWG sync.WaitGroup
+		wakeWG.Add(1)
+		go func() {
+			defer wakeWG.Done()
+			for {
+				select {
+				case g.wake <- struct{}{}:
+				default:
+				}
+				select {
+				case <-stopWake:
+					return
+				default:
+				}
+			}
+		}()
+
+		err := srv.def.PromoteGeoReplication(ctx, true)
+		close(stopWake)
+		wakeWG.Wait()
+		if err != nil {
+			t.Fatalf("round %d: forced PromoteGeoReplication() error: %v", round, err)
+		}
+
+		st := srv.def.GeoReplicationStatus()
+		if st.LostChanges != 3 || st.LagCount != 0 || st.Promoting || st.State != RegionReady {
+			t.Fatalf("round %d: status after forced promotion = %+v, want LostChanges=3 LagCount=0 Promoting=false State=Ready", round, st)
+		}
+		counts, err := srv.Broker().Counts(ctx, "q")
+		if err != nil {
+			t.Fatalf("round %d: Counts() error: %v", round, err)
+		}
+		if counts.Active != 0 {
+			t.Fatalf("round %d: %d dropped messages were flushed onto the replica before forced promotion", round, counts.Active)
+		}
+	}
+
+	// 3. Subsequent planned promotion clears dropping and flushes pending changes without waiting for Delay.
+	sendN("kept", 2)
+	if st := srv.def.GeoReplicationStatus(); st.LagCount != 2 {
+		t.Fatalf("LagCount before planned promotion = %d, want 2", st.LagCount)
+	}
+	if err := srv.def.PromoteGeoReplication(ctx, false); err != nil {
+		t.Fatalf("planned PromoteGeoReplication() error: %v", err)
+	}
+	if st := srv.def.GeoReplicationStatus(); st.LostChanges != 0 || st.LagCount != 0 || st.State != RegionReady {
+		t.Fatalf("status after planned promotion = %+v, want LostChanges=0 LagCount=0 State=Ready", st)
+	}
+	counts, err := srv.Broker().Counts(ctx, "q")
+	if err != nil {
+		t.Fatalf("Counts() after planned promotion: %v", err)
+	}
+	if counts.Active != 2 {
+		t.Fatalf("Active after planned promotion = %d, want 2", counts.Active)
+	}
+}

@@ -97,7 +97,10 @@ type geoReplication struct {
 	pendingHead int
 	// flush makes the worker apply changes without waiting for their
 	// delay, for a planned promotion.
-	flush         bool
+	flush bool
+	// dropping pauses the worker during a forced promotion so pending
+	// changes are dropped rather than applied before the store swap.
+	dropping      bool
 	promoting     bool
 	lastPromotion time.Time
 	lost          int
@@ -367,7 +370,7 @@ func (g *geoReplication) run() {
 			hasNext bool
 			wait    time.Duration
 		)
-		if g.pendingLenLocked() > 0 {
+		if !g.dropping && g.pendingLenLocked() > 0 {
 			hasNext = true
 			if !g.flush {
 				wait = time.Until(g.pendingPeekLocked().at.Add(g.cfg.Delay))
@@ -386,6 +389,8 @@ func (g *geoReplication) run() {
 				timer.Reset(wait)
 			}
 			timerC = timer.C
+		} else if timer != nil {
+			timer.Stop()
 		}
 		select {
 		case <-g.done:
@@ -401,7 +406,7 @@ func (g *geoReplication) apply() {
 	g.applyMu.Lock()
 	defer g.applyMu.Unlock()
 	g.mu.Lock()
-	if g.closed || g.pendingLenLocked() == 0 {
+	if g.closed || g.dropping || g.pendingLenLocked() == 0 {
 		g.mu.Unlock()
 		return
 	}
@@ -494,18 +499,28 @@ func (n *Namespace) PromoteGeoReplication(ctx context.Context, forced bool) erro
 		return georepErr("the secondary region is %s, not Ready", state)
 	}
 	g.promoting = true
-	g.flush = true
+	g.flush = !forced
+	g.dropping = forced
 	g.promoWG.Add(1)
 	g.mu.Unlock()
 	defer func() {
 		g.mu.Lock()
-		g.promoting, g.flush = false, false
+		g.promoting, g.flush, g.dropping = false, false, false
+		shouldWake := !g.closed && g.pendingLenLocked() > 0
 		g.mu.Unlock()
+		if shouldWake {
+			select {
+			case g.wake <- struct{}{}:
+			default:
+			}
+		}
 		g.promoWG.Done()
 	}()
-	select {
-	case g.wake <- struct{}{}:
-	default:
+	if !forced {
+		select {
+		case g.wake <- struct{}{}:
+		default:
+		}
 	}
 
 	oldPrimary := n.store.Get()
@@ -581,7 +596,7 @@ func (n *Namespace) PromoteGeoReplication(ctx context.Context, forced bool) erro
 		g.replica = oldPrimary
 		g.cfg.PrimaryRegion, g.cfg.SecondaryRegion = g.cfg.SecondaryRegion, g.cfg.PrimaryRegion
 		g.lastPromotion = time.Now()
-		g.promoting, g.flush = false, false
+		g.promoting, g.flush, g.dropping = false, false, false
 		g.mu.Unlock()
 		return newPrimary, nil
 	}()

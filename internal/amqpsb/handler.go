@@ -640,14 +640,15 @@ func managementReply(code int32, description string) *frames.Message {
 }
 
 // managementErrorReply is a $management error response including errorCondition
-// alongside statusCode and statusDescription.
+// (encoded as an AMQP symbol to match Service Bus and the .NET SDK) alongside
+// statusCode and statusDescription.
 func managementErrorReply(code int32, cond encoding.Symbol, description string) *frames.Message {
 	props := encoding.Map{
 		{Key: "statusCode", Value: code},
 		{Key: "statusDescription", Value: description},
 	}
 	if cond != "" {
-		props = append(props, encoding.MapEntry{Key: "errorCondition", Value: string(cond)})
+		props = append(props, encoding.MapEntry{Key: "errorCondition", Value: cond})
 	}
 	return &frames.Message{ApplicationProperties: props}
 }

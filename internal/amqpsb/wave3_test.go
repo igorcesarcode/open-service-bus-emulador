@@ -198,8 +198,8 @@ func TestEnlistAfterDischargeRejectedAndNoLockLeak(t *testing.T) {
 			{Key: "sequence-numbers", Value: encoding.Array{defSeq}},
 			{Key: "receiver-settle-mode", Value: int32(0)},
 		}, &frames.TransactionalState{TxnID: txnID})
-		if cond, _ := r.ApplicationProperties.Get("errorCondition"); cond != string(condTxnUnknownID) {
-			t.Fatalf("round %d: post-discharge receive-deferred cond = %v, want %q", round, cond, condTxnUnknownID)
+		if cond, _ := r.ApplicationProperties.Get("errorCondition"); cond != condTxnUnknownID {
+			t.Fatalf("round %d: post-discharge receive-deferred cond = %#v (%T), want %#v", round, cond, cond, condTxnUnknownID)
 		}
 		break
 	}
@@ -451,8 +451,8 @@ func TestCancelScheduledRejectsCrossEntityAfterReceive(t *testing.T) {
 	if code, _ := r.ApplicationProperties.Get("statusCode"); code != statusBadRequest {
 		t.Fatalf("cross-entity cancel statusCode = %v, want 400", code)
 	}
-	if cond, _ := r.ApplicationProperties.Get("errorCondition"); cond != string(amqp.CondNotAllowed) {
-		t.Fatalf("cross-entity cancel errorCondition = %v, want %q", cond, amqp.CondNotAllowed)
+	if cond, _ := r.ApplicationProperties.Get("errorCondition"); cond != amqp.CondNotAllowed {
+		t.Fatalf("cross-entity cancel errorCondition = %#v (%T), want %#v", cond, cond, amqp.CondNotAllowed)
 	}
 
 	// Same-entity cancel-scheduled-message on q1 MUST succeed!
@@ -988,5 +988,52 @@ func TestIngressNormalizesSymbolicDescriptors(t *testing.T) {
 	assertNormalized(t, "sched-rewrite", imSched3.Payload, "sched-override")
 	if imSched3.SessionID != "sess-1" || imSched3.PartitionKey != "pk-override" {
 		t.Errorf("sched-rewrite metadata = (sess=%q pk=%q), want (sess-1, pk-override)", imSched3.SessionID, imSched3.PartitionKey)
+	}
+}
+
+// TestManagementErrorConditionWireSymbol verifies that managementErrorReply
+// encodes errorCondition on the wire as an AMQP symbol (0xa3 sym8, not 0xa1
+// str8), matching real Azure Service Bus and preventing InvalidCastException
+// in the .NET Azure.Messaging.ServiceBus SDK.
+func TestManagementErrorConditionWireSymbol(t *testing.T) {
+	t.Parallel()
+	msg := managementErrorReply(statusConflict, condEntityExists, "rule already exists")
+	raw, err := frames.MarshalMessage(msg)
+	if err != nil {
+		t.Fatalf("MarshalMessage: %v", err)
+	}
+
+	// Key "errorCondition" is AMQP str8 (0xa1), followed immediately by its
+	// value encoded as AMQP sym8 (0xa3).
+	wantKey := append([]byte{0xa1, byte(len("errorCondition"))}, []byte("errorCondition")...)
+	wantVal := append([]byte{0xa3, byte(len(condEntityExists))}, []byte(condEntityExists)...)
+	wantSeq := append(wantKey, wantVal...)
+	if !bytes.Contains(raw, wantSeq) {
+		t.Fatalf("wire bytes do not encode errorCondition as AMQP sym8 (0xa3): %x", raw)
+	}
+
+	decoded, err := frames.UnmarshalMessage(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalMessage: %v", err)
+	}
+	if code, _ := decoded.ApplicationProperties.Get("statusCode"); code != statusConflict {
+		t.Errorf("statusCode = %#v (%T), want int32(%d)", code, code, statusConflict)
+	}
+	if desc, _ := decoded.ApplicationProperties.Get("statusDescription"); desc != "rule already exists" {
+		t.Errorf("statusDescription = %#v (%T), want %q", desc, desc, "rule already exists")
+	}
+	cond, ok := decoded.ApplicationProperties.Get("errorCondition")
+	if !ok {
+		t.Fatal("errorCondition missing after round-trip")
+	}
+	sym, isSym := cond.(encoding.Symbol)
+	if !isSym || sym != condEntityExists {
+		t.Fatalf("errorCondition = %#v (%T), want encoding.Symbol(%q)", cond, cond, condEntityExists)
+	}
+
+	// Empty condition omits errorCondition.
+	emptyMsg := managementErrorReply(statusInternal, "", "boom")
+	if _, has := emptyMsg.ApplicationProperties.Get("errorCondition"); has {
+		t.Errorf("empty cond unexpectedly set errorCondition: %+v", emptyMsg.ApplicationProperties)
 	}
 }
