@@ -593,7 +593,7 @@ func (r *receiver) deliverBatch(ctx context.Context, ds []*broker.Delivery, lock
 	dels := (*sentDeliveries)[:0]
 	totalBytes := 0
 	for _, d := range ds {
-		payload, perr := deliveryPayload(d, locked)
+		prefix, tail, perr := deliveryPayloadSplit(d, locked)
 		if perr != nil {
 			r.h.logger().Error("encoding delivery", "entity", r.addr.String(), "seq", d.SequenceNumber, "err", perr)
 			if locked {
@@ -604,13 +604,14 @@ func (r *receiver) deliverBatch(ctx context.Context, ds []*broker.Delivery, lock
 			}
 			continue
 		}
-		totalBytes += len(payload)
+		totalBytes += len(prefix) + len(tail)
 		tag := zeroDeliveryTag
 		if locked {
 			tag = deliveryTag(d.LockToken)
 		}
 		out = append(out, amqp.OutboundMessage{
-			Payload: payload,
+			Payload: prefix,
+			Tail:    tail,
 			Opts:    amqp.SendOptions{Tag: tag, Settled: !locked},
 		})
 		dels = append(dels, d)

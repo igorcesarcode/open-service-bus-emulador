@@ -399,6 +399,12 @@ func scheduledMessage(entry encoding.Map, payload []byte) (broker.IncomingMessag
 			return broker.IncomingMessage{}, err
 		}
 	}
+	if info.HasSymbolicDescriptors {
+		payload, err = frames.NormalizeSymbolicDescriptors(payload)
+		if err != nil {
+			return broker.IncomingMessage{}, err
+		}
+	}
 
 	im := broker.IncomingMessage{
 		Payload:         payload,

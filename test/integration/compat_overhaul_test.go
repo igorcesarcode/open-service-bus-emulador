@@ -1214,7 +1214,7 @@ func TestCompatOverhaulSymbolicMessageDescriptors(t *testing.T) {
 		}
 		msg, err := rx.Receive(gctx, nil)
 		if err != nil {
-			t.Skipf("KNOWN WAVE 3 BUG (symbolic-to-numeric descriptor normalization): go-amqp Receiver failed to decode passthrough symbolic descriptors in tail: %v", err)
+			t.Fatalf("Receive: %v", err)
 		}
 		_ = rx.AcceptMessage(gctx, msg)
 		if string(msg.GetData()) != "symbolic-data-payload" {

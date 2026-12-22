@@ -252,9 +252,13 @@ func (b *Broker) SwapStore(ctx context.Context, st *store.Store) error {
 	if err != nil {
 		return err
 	}
+	rt := b.routes.Load()
 	for _, old := range oldByID {
 		if old.state != nil {
 			old.state.notify()
+		}
+		if rt == nil || rt.byPath[old.Path] == nil {
+			b.rec.Forget(old.Path)
 		}
 	}
 	b.wakeTimers()
@@ -553,6 +557,7 @@ func (b *Broker) deleteLocked(ctx context.Context, path, detail string) error {
 		if x.state != nil {
 			x.state.notify()
 		}
+		b.rec.Forget(x.Path)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package amqpsb
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/encoding"
@@ -691,5 +693,300 @@ func TestReceiverSettleBuffersReusedAndCleared(t *testing.T) {
 	}
 	if c, _ := b.Counts(ctx, "q"); c.Active != 0 {
 		t.Fatalf("Active = %d, want 0", c.Active)
+	}
+}
+
+// TestDeliveryPayloadSplitMatchesAndZeroCopyTail verifies deliveryPayloadSplit
+// produces byte-identical output to deliveryPayload for both locked and
+// unlocked modes while returning a tail slice aliasing d.Payload without copy,
+// and that scatter delivery over AMQP works for both single-frame and
+// multi-frame messages.
+func TestDeliveryPayloadSplitMatchesAndZeroCopyTail(t *testing.T) {
+	t.Parallel()
+	ttl := 45 * time.Second
+	raw := mustMarshalMsg(t, &frames.Message{
+		Header: &frames.Header{Durable: true, TTL: &ttl},
+		DeliveryAnnotations: encoding.Map{
+			{Key: encoding.Symbol("x-user-da"), Value: "keep-me"},
+			{Key: encoding.Symbol("x-opt-lock-token"), Value: "spoofed"},
+		},
+		MessageAnnotations: encoding.Map{
+			{Key: encoding.Symbol("x-user-ma"), Value: "ma-val"},
+		},
+		Properties: &frames.Properties{
+			MessageID: "split-msg-1",
+			Subject:   "split-subj",
+		},
+		ApplicationProperties: encoding.Map{
+			{Key: "k", Value: "v"},
+		},
+		Data:   [][]byte{bytes.Repeat([]byte("A"), 4096)},
+		Footer: encoding.Map{{Key: encoding.Symbol("x-foot"), Value: "f1"}},
+	})
+	enq := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	d := &broker.Delivery{
+		SequenceNumber:   42,
+		EnqueuedAt:       enq,
+		ExpiresAt:        enq.Add(30 * time.Second),
+		EffectiveTTL:     30 * time.Second,
+		LockedUntil:      enq.Add(time.Minute),
+		LockToken:        broker.LockToken{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		DeliveryCount:    3,
+		State:            broker.MessageStateActive,
+		DeadLetterSource: "origin-q",
+		OriginSeq:        7,
+		Partitioned:      true,
+		Partition:        4,
+		Payload:          raw,
+	}
+
+	for _, locked := range []bool{true, false} {
+		whole, err := deliveryPayload(d, locked)
+		if err != nil {
+			t.Fatalf("deliveryPayload(locked=%v): %v", locked, err)
+		}
+		prefix, tail, err := deliveryPayloadSplit(d, locked)
+		if err != nil {
+			t.Fatalf("deliveryPayloadSplit(locked=%v): %v", locked, err)
+		}
+		combined := append(append([]byte(nil), prefix...), tail...)
+		if !bytes.Equal(combined, whole) {
+			t.Fatalf("locked=%v: prefix+tail (%d+%d) != deliveryPayload (%d)", locked, len(prefix), len(tail), len(whole))
+		}
+		if len(tail) == 0 {
+			t.Fatalf("locked=%v: expected non-empty tail", locked)
+		}
+		// Verify zero-copy aliasing: tail must point inside d.Payload.
+		wantTailPtr := unsafe.SliceData(d.Payload[len(d.Payload)-len(tail):])
+		if unsafe.SliceData(tail) != wantTailPtr {
+			t.Fatalf("locked=%v: tail did not alias d.Payload (unexpected body copy)", locked)
+		}
+	}
+
+	// End-to-end scatter delivery across AMQP link (both small single-frame and
+	// large multi-frame payloads > 64KB default frame size).
+	b, _, h := newTestEnv(t, auth.Options{Mode: auth.ModeNone}, func(b *broker.Broker, _ *auth.Authority) {
+		p := broker.DefaultProperties(broker.KindQueue)
+		p.MaxMessageSizeInKilobytes = 1024
+		if _, err := b.CreateQueue(context.Background(), "scatter-q", p); err != nil {
+			t.Fatal(err)
+		}
+	})
+	smallBody := []byte("small-scatter-body")
+	largeBody := bytes.Repeat([]byte("LARGE-SCATTER-PAYLOAD-"), 5000) // ~110KB -> multi-frame
+	if _, err := b.Send(context.Background(), "scatter-q", []broker.IncomingMessage{
+		{Payload: mustMarshalMsg(t, &frames.Message{Properties: &frames.Properties{MessageID: "s1"}, Data: [][]byte{smallBody}}), MessageID: "s1"},
+		{Payload: mustMarshalMsg(t, &frames.Message{Properties: &frames.Properties{MessageID: "s2"}, Data: [][]byte{largeBody}}), MessageID: "s2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &amqp.Server{Handler: h}
+	pc := newPipeClient(t, srv)
+	pc.openAndBegin()
+	if _, ferr := pc.attachReceiver("rx-scatter", "scatter-q", frames.ReceiverSettleModeSecond, nil, "rx-scatter", 2); ferr != nil {
+		t.Fatalf("attachReceiver: %v", ferr)
+	}
+
+	for i, wantBody := range [][]byte{smallBody, largeBody} {
+		// Reassemble possibly multi-frame transfer.
+		var assembled []byte
+		var delID uint32
+		first := true
+		for {
+			tr := pc.receiveTransfer()
+			if first {
+				delID = *tr.DeliveryID
+				first = false
+			}
+			assembled = append(assembled, tr.Payload...)
+			if !tr.More {
+				break
+			}
+		}
+		msg, err := frames.UnmarshalMessage(assembled)
+		if err != nil {
+			t.Fatalf("msg %d UnmarshalMessage: %v", i, err)
+		}
+		if len(msg.Data) != 1 || !bytes.Equal(msg.Data[0], wantBody) {
+			t.Fatalf("msg %d body mismatch: got %d bytes, want %d bytes", i, len(msg.Data[0]), len(wantBody))
+		}
+		if _, ok := msg.MessageAnnotations.Get(annotationSequenceNumber); !ok {
+			t.Errorf("msg %d missing x-opt-sequence-number", i)
+		}
+		if _, ok := msg.DeliveryAnnotations.Get(annotationLockToken); !ok {
+			t.Errorf("msg %d missing x-opt-lock-token", i)
+		}
+		pc.queueFrame(frames.TypeAMQP, 0, &frames.Disposition{
+			Role: frames.RoleReceiver, First: delID, Settled: true, State: &frames.Accepted{},
+		}, nil)
+		pc.flush()
+	}
+}
+
+func writeSymbolicSectionTest(w *encoding.Writer, sym string, body func(*encoding.Writer)) {
+	w.WriteRaw([]byte{0x00})
+	w.WriteSymbol(encoding.Symbol(sym))
+	body(w)
+}
+
+func buildSymbolicTestPayload(msgID string, withHeader bool) []byte {
+	var w encoding.Writer
+	if withHeader {
+		writeSymbolicSectionTest(&w, "amqp:header:list", func(w *encoding.Writer) {
+			m := w.BeginList()
+			w.WriteBool(true)
+			w.WriteNull()
+			w.WriteUint32(60000)
+			w.EndList(m, 3)
+		})
+	}
+	writeSymbolicSectionTest(&w, "amqp:delivery-annotations:map", func(w *encoding.Writer) {
+		_ = w.WriteMap(encoding.Map{{Key: encoding.Symbol("x-da"), Value: "da1"}})
+	})
+	writeSymbolicSectionTest(&w, "amqp:message-annotations:map", func(w *encoding.Writer) {
+		_ = w.WriteMap(encoding.Map{{Key: encoding.Symbol("x-opt-partition-key"), Value: "pk1"}})
+	})
+	if msgID != "omit-props" {
+		writeSymbolicSectionTest(&w, "amqp:properties:list", func(w *encoding.Writer) {
+			m := w.BeginList()
+			if msgID == "" {
+				w.WriteNull()
+			} else {
+				_ = w.WriteString(msgID)
+			}
+			w.WriteNull()
+			w.WriteNull()
+			_ = w.WriteString("sym-subj")
+			w.EndList(m, 4)
+		})
+	}
+	writeSymbolicSectionTest(&w, "amqp:application-properties:map", func(w *encoding.Writer) {
+		_ = w.WriteMap(encoding.Map{{Key: "traceparent", Value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}})
+	})
+	writeSymbolicSectionTest(&w, "amqp:data:binary", func(w *encoding.Writer) {
+		w.WriteBinary([]byte("sym-body"))
+	})
+	writeSymbolicSectionTest(&w, "amqp:footer:map", func(w *encoding.Writer) {
+		_ = w.WriteMap(encoding.Map{{Key: encoding.Symbol("x-f"), Value: "f1"}})
+	})
+	return w.Bytes()
+}
+
+// TestIngressNormalizesSymbolicDescriptors verifies all AMQP ingress paths
+// (single message, 0x80013700 batch, and $management schedule-message)
+// normalize symbolic section descriptors to numeric codes while keeping the
+// numeric fast path zero-copy.
+func TestIngressNormalizesSymbolicDescriptors(t *testing.T) {
+	t.Parallel()
+
+	assertNormalized := func(t *testing.T, label string, payload []byte, wantID string) {
+		t.Helper()
+		info, err := frames.InspectIncoming(payload, true)
+		if err != nil {
+			t.Fatalf("%s: InspectIncoming: %v", label, err)
+		}
+		if info.HasSymbolicDescriptors {
+			t.Fatalf("%s: stored payload still has symbolic descriptors", label)
+		}
+		msg, err := frames.UnmarshalMessage(payload)
+		if err != nil {
+			t.Fatalf("%s: UnmarshalMessage: %v", label, err)
+		}
+		if len(msg.Data) != 1 || string(msg.Data[0]) != "sym-body" {
+			t.Fatalf("%s: Data = %q, want sym-body", label, msg.Data)
+		}
+		if msg.Properties == nil || msg.Properties.MessageID == nil || msg.Properties.MessageID == "" {
+			t.Fatalf("%s: missing MessageID: %+v", label, msg.Properties)
+		}
+		if wantID != "" && msg.Properties.MessageID != wantID {
+			t.Fatalf("%s: MessageID = %v, want %q", label, msg.Properties.MessageID, wantID)
+		}
+		if v, _ := msg.DeliveryAnnotations.Get(encoding.Symbol("x-da")); v != "da1" {
+			t.Errorf("%s: x-da = %v, want da1", label, v)
+		}
+		if v, _ := msg.Footer.Get(encoding.Symbol("x-f")); v != "f1" {
+			t.Errorf("%s: x-f = %v, want f1", label, v)
+		}
+	}
+
+	// 1. Numeric fast path stays zero-copy when MessageID is present.
+	numRaw := mustMarshalMsg(t, &frames.Message{
+		Properties: &frames.Properties{MessageID: "num-1"},
+		Data:       [][]byte{[]byte("numeric-fast")},
+	})
+	imNum, _, err := incomingMessageWithTrace(numRaw, false)
+	if err != nil {
+		t.Fatalf("numeric incomingMessageWithTrace: %v", err)
+	}
+	if unsafe.SliceData(imNum.Payload) != unsafe.SliceData(numRaw) {
+		t.Fatal("numeric fast path unexpectedly copied payload")
+	}
+
+	// 2. Single message ingress: with MessageID, nil MessageID, and omitted Properties.
+	for _, tc := range []struct {
+		name  string
+		msgID string
+		want  string
+	}{
+		{"with-id", "sym-id-1", "sym-id-1"},
+		{"nil-id", "", ""},
+		{"omit-props", "omit-props", ""},
+	} {
+		im, tid, err := incomingMessageWithTrace(buildSymbolicTestPayload(tc.msgID, true), true)
+		if err != nil {
+			t.Fatalf("%s: incomingMessageWithTrace: %v", tc.name, err)
+		}
+		if tid == "" {
+			t.Errorf("%s: expected traceparent extracted", tc.name)
+		}
+		assertNormalized(t, tc.name, im.Payload, tc.want)
+	}
+
+	// 3. 0x80013700 batch with symbolic outer wrapper AND symbolic inner messages.
+	var bw encoding.Writer
+	writeSymbolicSectionTest(&bw, "amqp:data:binary", func(w *encoding.Writer) {
+		w.WriteBinary(buildSymbolicTestPayload("batch-sym-1", true))
+	})
+	writeSymbolicSectionTest(&bw, "amqp:data:binary", func(w *encoding.Writer) {
+		w.WriteBinary(buildSymbolicTestPayload("", false))
+	})
+	batchMsgs, _, err := decodeDelivery(&amqp.Delivery{
+		Format:  frames.MessageFormatBatch,
+		Payload: bw.Bytes(),
+	}, false)
+	if err != nil {
+		t.Fatalf("decodeDelivery(batch): %v", err)
+	}
+	if len(batchMsgs) != 2 {
+		t.Fatalf("batch len = %d, want 2", len(batchMsgs))
+	}
+	assertNormalized(t, "batch[0]", batchMsgs[0].Payload, "batch-sym-1")
+	assertNormalized(t, "batch[1]", batchMsgs[1].Payload, "")
+
+	// 4. $management schedule-message: unchanged, SpliceMessageID, and RewriteMessage paths.
+	imSched1, err := scheduledMessage(encoding.Map{}, buildSymbolicTestPayload("sched-1", true))
+	if err != nil {
+		t.Fatalf("scheduledMessage(unchanged): %v", err)
+	}
+	assertNormalized(t, "sched-unchanged", imSched1.Payload, "sched-1")
+
+	imSched2, err := scheduledMessage(encoding.Map{}, buildSymbolicTestPayload("", true))
+	if err != nil {
+		t.Fatalf("scheduledMessage(splice): %v", err)
+	}
+	assertNormalized(t, "sched-splice", imSched2.Payload, "")
+
+	imSched3, err := scheduledMessage(encoding.Map{
+		{Key: "message-id", Value: "sched-override"},
+		{Key: "session-id", Value: "sess-1"},
+		{Key: "partition-key", Value: "pk-override"},
+	}, buildSymbolicTestPayload("orig-id", true))
+	if err != nil {
+		t.Fatalf("scheduledMessage(rewrite): %v", err)
+	}
+	assertNormalized(t, "sched-rewrite", imSched3.Payload, "sched-override")
+	if imSched3.SessionID != "sess-1" || imSched3.PartitionKey != "pk-override" {
+		t.Errorf("sched-rewrite metadata = (sess=%q pk=%q), want (sess-1, pk-override)", imSched3.SessionID, imSched3.PartitionKey)
 	}
 }

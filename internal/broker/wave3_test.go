@@ -11,6 +11,7 @@ import (
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/encoding"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/frames"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/filter"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/metrics"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/store"
 )
 
@@ -550,5 +551,114 @@ func TestSettleAllAtomicRollback(t *testing.T) {
 	c, _ = b.Counts(ctx, "q")
 	if c.Active != 0 {
 		t.Fatalf("Counts after valid SettleAll = %+v, want Active=0", c)
+	}
+}
+
+func TestDeleteEntityForgetsMetricsAfterDrain(t *testing.T) {
+	b, clock := newTestBroker(t)
+	ctx := context.Background()
+
+	hasTotalEntity := func(entity string) bool {
+		counters, _, err := b.MetricTotals(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range counters {
+			if c.Entity == entity {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Mixed-case queue deletion: undrained samples survive deletion, flush
+	// persists them to the store, and Drain prunes the entity from entMap.
+	newQueue(t, b, "EphemeralQueue", nil)
+	send(t, b, "EphemeralQueue", testMsg{body: "a"}, testMsg{body: "b"})
+	if !hasTotalEntity("ephemeralqueue") {
+		t.Fatal("ephemeralqueue missing from MetricTotals before delete")
+	}
+	if err := b.DeleteEntity(ctx, "EphemeralQueue"); err != nil {
+		t.Fatal(err)
+	}
+	// Undrained samples are still visible before the minute closes.
+	if got := sum(readMetrics(t, b, clock, "EphemeralQueue")[metrics.IncomingMessages]); got != 2 {
+		t.Fatalf("IncomingMessages right after delete = %d, want 2", got)
+	}
+	clock.Advance(2 * time.Minute)
+	if err := b.flushMetrics(ctx, clock.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	if hasTotalEntity("ephemeralqueue") {
+		t.Fatal("ephemeralqueue was not pruned from Recorder after DeleteEntity + flush")
+	}
+	// Flushed samples remain queryable in historical store metrics.
+	if got := sum(readMetrics(t, b, clock, "EphemeralQueue")[metrics.IncomingMessages]); got != 2 {
+		t.Fatalf("historical IncomingMessages after flush = %d, want 2", got)
+	}
+
+	// Recreating the same entity name works cleanly.
+	newQueue(t, b, "EphemeralQueue", nil)
+	send(t, b, "EphemeralQueue", testMsg{body: "c"})
+	if !hasTotalEntity("ephemeralqueue") {
+		t.Fatal("recreated ephemeralqueue missing from MetricTotals")
+	}
+
+	// 2. Deleting a topic forgets BOTH the topic and its cascaded subscriptions.
+	newTopic(t, b, "EphemeralTopic", map[string][]Rule{"SubA": nil, "SubB": nil})
+	send(t, b, "EphemeralTopic", testMsg{body: "t1"})
+	subAddr, err := b.Resolve("EphemeralTopic/Subscriptions/SubA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Receive(ctx, subAddr, 1, ReceiveAndDelete); err != nil {
+		t.Fatal(err)
+	}
+	if !hasTotalEntity("ephemeraltopic") || !hasTotalEntity("ephemeraltopic/subscriptions/suba") {
+		t.Fatal("topic or sub missing from MetricTotals before delete")
+	}
+	if err := b.DeleteEntity(ctx, "EphemeralTopic"); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Minute)
+	if err := b.flushMetrics(ctx, clock.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range []string{"ephemeraltopic", "ephemeraltopic/subscriptions/suba", "ephemeraltopic/subscriptions/subb"} {
+		if hasTotalEntity(ent) {
+			t.Errorf("%q was not pruned after cascaded topic deletion", ent)
+		}
+	}
+
+	// 3. Auto-deleted idle entity also forgets its metrics.
+	newQueue(t, b, "IdleQueue", func(p *Properties) { p.AutoDeleteOnIdle = time.Minute })
+	send(t, b, "IdleQueue", testMsg{body: "idle"})
+	clock.Advance(2 * time.Minute)
+	if _, err := b.sweepIdle(ctx, clock.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Minute)
+	if err := b.flushMetrics(ctx, clock.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	if hasTotalEntity("idlequeue") {
+		t.Fatal("idlequeue was not pruned after auto-delete on idle")
+	}
+
+	// 4. SwapStore forgets entities absent from the new store.
+	st2, err := store.Open(ctx, store.Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st2.Close() })
+	if err := b.SwapStore(ctx, st2); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Minute)
+	if err := b.flushMetrics(ctx, clock.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	if hasTotalEntity("ephemeralqueue") {
+		t.Fatal("ephemeralqueue was not pruned after SwapStore")
 	}
 }

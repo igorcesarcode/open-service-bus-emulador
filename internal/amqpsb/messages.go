@@ -45,6 +45,12 @@ func incomingMessageWithTrace(payload []byte, needTrace bool) (broker.IncomingMe
 			return broker.IncomingMessage{}, "", err
 		}
 	}
+	if info.HasSymbolicDescriptors {
+		payload, err = frames.NormalizeSymbolicDescriptors(payload)
+		if err != nil {
+			return broker.IncomingMessage{}, "", err
+		}
+	}
 	im := broker.IncomingMessage{Payload: payload}
 	if p := info.Properties; p != nil {
 		im.MessageID = broker.MessageIDString(p.MessageID)
@@ -83,6 +89,48 @@ func incomingMessageWithTrace(payload []byte, needTrace bool) (broker.IncomingMe
 	return im, traceID, nil
 }
 
+func applyDeliveryAnnotations(d *broker.Delivery, locked bool, h *frames.Header, deliveryAnn, msgAnn *encoding.Map) bool {
+	// The header counts earlier deliveries; clients add one.
+	h.DeliveryCount = uint32(max(0, d.DeliveryCount-1))
+
+	effTTL := d.EffectiveTTL
+	if effTTL == 0 && !d.ExpiresAt.IsZero() && !d.EnqueuedAt.IsZero() {
+		effTTL = d.ExpiresAt.Sub(d.EnqueuedAt)
+	}
+	if effTTL > 0 && effTTL.Milliseconds() < 1<<32 {
+		if h.TTL == nil || *h.TTL > effTTL {
+			ttl := effTTL
+			h.TTL = &ttl
+		}
+	}
+
+	msgAnn.Set(annotationSequenceNumber, d.SequenceNumber)
+	msgAnn.Set(annotationEnqueuedTime, d.EnqueuedAt)
+	msgAnn.Set(annotationMessageState, int32(d.State))
+	if d.DeadLetterSource != "" {
+		msgAnn.Set(annotationDeadLetterSource, d.DeadLetterSource)
+	}
+	if d.OriginSeq > 0 {
+		if _, exists := msgAnn.Get(annotationEnqueuedSequenceNumber); !exists {
+			msgAnn.Set(annotationEnqueuedSequenceNumber, d.OriginSeq)
+		}
+	}
+	if d.Partitioned {
+		if _, exists := msgAnn.Get(annotationPartitionID); !exists {
+			msgAnn.Set(annotationPartitionID, int16(d.Partition))
+		}
+	}
+
+	if locked {
+		msgAnn.Set(annotationLockedUntil, d.LockedUntil)
+		deliveryAnn.Set(annotationLockToken, encoding.UUID(d.LockToken))
+	} else {
+		msgAnn.Delete(annotationLockedUntil)
+		deliveryAnn.Delete(annotationLockToken)
+	}
+	return true
+}
+
 // deliveryPayload adds the system annotations of d to its stored message by
 // rewriting only the transport prefix (Header, DeliveryAnnotations,
 // MessageAnnotations). Properties, ApplicationProperties, and the body are
@@ -90,45 +138,16 @@ func incomingMessageWithTrace(payload []byte, needTrace bool) (broker.IncomingMe
 // preserved.
 func deliveryPayload(d *broker.Delivery, locked bool) ([]byte, error) {
 	return frames.RewriteHeaderAnnotations(d.Payload, func(h *frames.Header, deliveryAnn, msgAnn *encoding.Map) bool {
-		// The header counts earlier deliveries; clients add one.
-		h.DeliveryCount = uint32(max(0, d.DeliveryCount-1))
+		return applyDeliveryAnnotations(d, locked, h, deliveryAnn, msgAnn)
+	})
+}
 
-		effTTL := d.EffectiveTTL
-		if effTTL == 0 && !d.ExpiresAt.IsZero() && !d.EnqueuedAt.IsZero() {
-			effTTL = d.ExpiresAt.Sub(d.EnqueuedAt)
-		}
-		if effTTL > 0 && effTTL.Milliseconds() < 1<<32 {
-			if h.TTL == nil || *h.TTL > effTTL {
-				ttl := effTTL
-				h.TTL = &ttl
-			}
-		}
-
-		msgAnn.Set(annotationSequenceNumber, d.SequenceNumber)
-		msgAnn.Set(annotationEnqueuedTime, d.EnqueuedAt)
-		msgAnn.Set(annotationMessageState, int32(d.State))
-		if d.DeadLetterSource != "" {
-			msgAnn.Set(annotationDeadLetterSource, d.DeadLetterSource)
-		}
-		if d.OriginSeq > 0 {
-			if _, exists := msgAnn.Get(annotationEnqueuedSequenceNumber); !exists {
-				msgAnn.Set(annotationEnqueuedSequenceNumber, d.OriginSeq)
-			}
-		}
-		if d.Partitioned {
-			if _, exists := msgAnn.Get(annotationPartitionID); !exists {
-				msgAnn.Set(annotationPartitionID, int16(d.Partition))
-			}
-		}
-
-		if locked {
-			msgAnn.Set(annotationLockedUntil, d.LockedUntil)
-			deliveryAnn.Set(annotationLockToken, encoding.UUID(d.LockToken))
-		} else {
-			msgAnn.Delete(annotationLockedUntil)
-			deliveryAnn.Delete(annotationLockToken)
-		}
-		return true
+// deliveryPayloadSplit is like deliveryPayload but returns the rewritten
+// transport prefix and a zero-copy tail slice aliasing d.Payload separately
+// for scatter delivery via amqp.OutboundMessage.
+func deliveryPayloadSplit(d *broker.Delivery, locked bool) (prefix, tail []byte, err error) {
+	return frames.RewriteHeaderAnnotationsSplit(d.Payload, func(h *frames.Header, deliveryAnn, msgAnn *encoding.Map) bool {
+		return applyDeliveryAnnotations(d, locked, h, deliveryAnn, msgAnn)
 	})
 }
 
