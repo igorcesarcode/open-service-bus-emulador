@@ -80,6 +80,11 @@ type subRoute struct {
 	// all reports whether the rules select every message unchanged, so
 	// the message need not be decoded.
 	all bool
+	// extraSeq reports whether routing a message to this subscription may
+	// allocate extra topic-sequenced rows (multiple action copies or local DLQ
+	// rows on filter/action/forward exceptions), which forbids contiguous
+	// topic sequence pre-allocation for multi-message batches.
+	extraSeq bool
 }
 
 // publishLocked publishes a new routing snapshot. The caller holds mu for
@@ -110,9 +115,11 @@ func (b *Broker) publishLocked() {
 		}
 		// A copy per action rule is still needed when another rule
 		// matches everything.
+		sr.extraSeq = e.Properties.ForwardTo != "" || e.Properties.DeadLetteringOnFilterEvaluationExceptions
 		for _, r := range sr.rules {
 			if r.action != nil {
 				sr.all = false
+				sr.extraSeq = true
 			}
 		}
 		rt.subs[e.Topic.id] = append(rt.subs[e.Topic.id], sr)
@@ -199,106 +206,194 @@ func (b *Broker) SendMany(ctx context.Context, address string, batches [][]Incom
 
 	// Pre-validate each batch outside the write transaction.
 	validCount := 0
-	totalValidMsgs := 0
 	for i, batch := range batches {
 		if verr := validateSendBatch(e, batch); verr != nil {
 			results[i].Err = verr
 			continue
 		}
 		validCount++
-		totalValidMsgs += len(batch)
 	}
 	if validCount == 0 {
 		b.recordSendManyMetrics(e, batches, results)
 		return results
 	}
 
-	var ec *enqueueCtx
-	werr := b.store.Write(b.batching(ctx, e), func(tx *store.Tx) error {
-		ec = b.newEnqueueCtx(tx)
-		// Pre-allocate one sequence range for the entire write when safe.
-		if totalValidMsgs > 1 && e.Properties.ForwardTo == "" && !e.Properties.RequiresDuplicateDetection {
-			first, err := tx.AllocSequence(e.id, totalValidMsgs)
-			if err != nil {
-				return err
-			}
-			ec.seqs = map[int64]*seqRange{e.id: {next: first, left: int64(totalValidMsgs)}}
-		}
+	var (
+		ec              *enqueueCtx
+		werr            error
+		committed       bool
+		lastNowMs       int64
+		totalDuplicates int
+		dirtyRetries    int
+	)
+	const maxBatchedDedupRetries = 2
+	for {
+		remainingMsgs := 0
 		for i, batch := range batches {
-			if results[i].Err != nil {
-				continue
-			}
-			if len(batch) == 0 {
-				continue
-			}
-			// Pre-check batch-level constraints before any dedup record is written.
-			if perr := ec.precheckBatch(e, batch); perr != nil {
-				results[i].Err = perr
-				continue
-			}
-			snap := ec.snapshot()
-			seqs := make([]int64, len(batch))
-			var berr error
-			for j, m := range batch {
-				seqs[j], berr = b.enqueue(ec, e, &outgoing{IncomingMessage: m}, 0)
-				if berr != nil {
-					break
-				}
-			}
-			if berr != nil {
-				if !isIsolatedSendError(berr) {
-					return berr
-				}
-				ec.rollbackTo(snap)
-				results[i].Err = berr
-				continue
-			}
-			results[i].Seqs = seqs
-		}
-		if err := ec.flush(); err != nil {
-			return err
-		}
-		if b.eventsOn() {
-			now := b.now()
-			tx.AfterCommitFirst(func() {
-				for i, batch := range batches {
-					if results[i].Err != nil || len(batch) == 0 {
-						continue
-					}
-					seqs := results[i].Seqs
-					for j, m := range batch {
-						a := []any{slog.String("entity", e.DisplayPath()), slog.Int64("seq", seqs[j]), slog.Int("bytes", len(m.Payload))}
-						if m.MessageID != "" {
-							a = append(a, slog.String("id", m.MessageID))
-						}
-						if m.SessionID != "" {
-							a = append(a, slog.String("session", m.SessionID))
-						}
-						if m.ScheduledEnqueueTime.After(now) {
-							a = append(a, slog.Time("scheduled", m.ScheduledEnqueueTime.UTC()))
-						}
-						b.events.Info("send", a...)
-					}
-				}
-			})
-			ec.registerEvents()
-		}
-		return nil
-	})
-	if werr != nil {
-		mapped := entityGone(werr, e)
-		spanErr = mapped
-		for i := range results {
 			if results[i].Err == nil {
 				results[i].Seqs = nil
-				results[i].Err = mapped
+				remainingMsgs += len(batch)
 			}
 		}
-		b.recordSendManyMetrics(e, batches, results)
-		return results
+		if remainingMsgs == 0 {
+			break
+		}
+		werr = b.store.Write(b.batching(ctx, e), func(tx *store.Tx) error {
+			ec = b.newEnqueueCtx(tx)
+			// Pre-allocate one sequence range for the entire write when safe.
+			if remainingMsgs > 1 && canPreallocSeq(ec.rt, e) {
+				first, err := tx.AllocSequence(e.id, remainingMsgs)
+				if err != nil {
+					return err
+				}
+				ec.seqs = map[int64]*seqRange{e.id: {next: first, left: int64(remainingMsgs)}}
+			}
+			for i, batch := range batches {
+				if results[i].Err != nil {
+					continue
+				}
+				if len(batch) == 0 {
+					continue
+				}
+				// Pre-check batch-level constraints before any dedup record is written.
+				if perr := ec.precheckBatch(e, batch); perr != nil {
+					results[i].Err = perr
+					continue
+				}
+				snap := ec.snapshot()
+				seqs := make([]int64, len(batch))
+				var berr error
+				for j, m := range batch {
+					seqs[j], berr = b.enqueue(ec, e, &outgoing{IncomingMessage: m}, 0)
+					if berr != nil {
+						break
+					}
+				}
+				if berr != nil {
+					if !isIsolatedSendError(berr) {
+						return berr
+					}
+					if ec.dedupWrites > snap.dedupWrites {
+						// This batch wrote to SQLite duplicates before failing;
+						// roll back the write tx so rejected MessageIDs never leak.
+						results[i].Err = berr
+						return errRetrySendMany
+					}
+					ec.rollbackTo(snap)
+					results[i].Err = berr
+					continue
+				}
+				results[i].Seqs = seqs
+			}
+			if err := ec.flush(); err != nil {
+				return err
+			}
+			if b.eventsOn() {
+				now := b.now()
+				tx.AfterCommitFirst(func() {
+					for i, batch := range batches {
+						if results[i].Err != nil || len(batch) == 0 {
+							continue
+						}
+						seqs := results[i].Seqs
+						for j, m := range batch {
+							a := []any{slog.String("entity", e.DisplayPath()), slog.Int64("seq", seqs[j]), slog.Int("bytes", len(m.Payload))}
+							if m.MessageID != "" {
+								a = append(a, slog.String("id", m.MessageID))
+							}
+							if m.SessionID != "" {
+								a = append(a, slog.String("session", m.SessionID))
+							}
+							if m.ScheduledEnqueueTime.After(now) {
+								a = append(a, slog.Time("scheduled", m.ScheduledEnqueueTime.UTC()))
+							}
+							b.events.Info("send", a...)
+						}
+					}
+				})
+				ec.registerEvents()
+			}
+			return nil
+		})
+		if errors.Is(werr, errRetrySendMany) {
+			werr = nil
+			dirtyRetries++
+			if dirtyRetries <= maxBatchedDedupRetries {
+				continue
+			}
+			// Multiple batches failed after writing dedup records: finish
+			// remaining batches individually so each gets its own SQLite
+			// rollback boundary in O(N) instead of O(N^2) retries.
+			for i, batch := range batches {
+				if results[i].Err != nil {
+					continue
+				}
+				results[i].Seqs = nil
+				if len(batch) == 0 {
+					continue
+				}
+				var bec *enqueueCtx
+				var seqs []int64
+				berr := b.store.Write(b.batching(ctx, e), func(tx *store.Tx) error {
+					bec = b.newEnqueueCtx(tx)
+					var err error
+					seqs, err = b.enqueueAll(bec, e, batch)
+					if err != nil {
+						return err
+					}
+					if err := bec.flush(); err != nil {
+						return err
+					}
+					if b.eventsOn() {
+						b.sentEvents(tx, e, batch, seqs)
+						bec.registerEvents()
+					}
+					return nil
+				})
+				if berr != nil {
+					if isIsolatedSendError(berr) {
+						results[i].Err = berr
+						continue
+					}
+					mapped := entityGone(berr, e)
+					spanErr = mapped
+					for k := i; k < len(results); k++ {
+						if results[k].Err == nil {
+							results[k].Seqs = nil
+							results[k].Err = mapped
+						}
+					}
+					break
+				}
+				results[i].Seqs = seqs
+				committed = true
+				lastNowMs = bec.now.UnixMilli()
+				totalDuplicates += bec.duplicates
+				bec.finish()
+			}
+			break
+		}
+		if werr != nil {
+			mapped := entityGone(werr, e)
+			spanErr = mapped
+			for i := range results {
+				if results[i].Err == nil {
+					results[i].Seqs = nil
+					results[i].Err = mapped
+				}
+			}
+			b.recordSendManyMetrics(e, batches, results)
+			return results
+		}
+		committed = true
+		lastNowMs = ec.now.UnixMilli()
+		totalDuplicates += ec.duplicates
+		ec.finish()
+		break
 	}
-	b.touch(e, ec.now.UnixMilli())
-	ec.finish()
+	if committed {
+		b.touch(e, lastNowMs)
+	}
 	b.recordSendManyMetrics(e, batches, results)
 	if telemetry.Enabled() {
 		totalMsgs := 0
@@ -315,9 +410,9 @@ func (b *Broker) SendMany(ctx context.Context, address string, batches [][]Incom
 		}
 		span := trace.SpanFromContext(ctx)
 		span.SetAttributes(attribute.Int("osb.count", totalMsgs), attribute.Int("osb.bytes", size))
-		if ec.duplicates > 0 {
-			span.SetAttributes(attribute.Int("osb.duplicates", ec.duplicates))
-			telemetry.Add(ctx, telemetry.DuplicatesDropped, int64(ec.duplicates), telemetry.Entity(e.DisplayPath()))
+		if totalDuplicates > 0 {
+			span.SetAttributes(attribute.Int("osb.duplicates", totalDuplicates))
+			telemetry.Add(ctx, telemetry.DuplicatesDropped, int64(totalDuplicates), telemetry.Entity(e.DisplayPath()))
 		}
 	}
 	return results
@@ -356,6 +451,30 @@ func (b *Broker) recordSendManyMetrics(e *Entity, batches [][]IncomingMessage, r
 		}
 	}
 	b.recordBatchRequests(e, okN, throttledN, userErrN, serverErrN, metrics.IncomingMessages, sentMsgs)
+}
+
+// errRetrySendMany triggers a clean SQLite transaction rollback in SendMany
+// when a batch fails with an isolated error after writing to duplicates.
+var errRetrySendMany = errors.New("broker: retry send_many after dedup rollback")
+
+// canPreallocSeq reports whether reserving one contiguous sequence block of
+// len(msgs) on e ahead of time preserves monotonic sequence ordering.
+func canPreallocSeq(rt *routes, e *Entity) bool {
+	if e.Properties.ForwardTo != "" || e.Properties.RequiresDuplicateDetection {
+		return false
+	}
+	if e.Kind != KindTopic {
+		return true
+	}
+	if rt == nil {
+		return false
+	}
+	for _, sr := range rt.subs[e.id] {
+		if sr.extraSeq {
+			return false
+		}
+	}
+	return true
 }
 
 // isIsolatedSendError reports whether err is a per-delivery validation/quota
@@ -445,8 +564,9 @@ func (b *Broker) sendTargetFrom(rt *routes, address string, msgs []IncomingMessa
 // their sequence numbers.
 func (b *Broker) enqueueAll(ec *enqueueCtx, e *Entity, msgs []IncomingMessage) ([]int64, error) {
 	seqs := make([]int64, len(msgs))
-	if len(msgs) > 1 && e.Properties.ForwardTo == "" && !e.Properties.RequiresDuplicateDetection {
-		// One sequence reservation for the whole batch (both queues and topics).
+	if len(msgs) > 1 && canPreallocSeq(ec.rt, e) {
+		// One sequence reservation for the whole batch (queues and topics
+		// whose subscriptions cannot allocate extra topic sequence numbers).
 		first, err := ec.tx.AllocSequence(e.id, len(msgs))
 		if err != nil {
 			return nil, err
@@ -488,24 +608,39 @@ type enqueueCtx struct {
 	// events buffers event-log callbacks when b.eventsOn() so SendMany batch
 	// rollbacks never emit events for rejected deliveries.
 	events []func()
+	// dedupWrites counts RecordMessageID calls that mutated SQLite duplicates.
+	dedupWrites int
+	// filterView is reused across top-level (hops == 0) topic messages in a
+	// batch so envMessage and its >16-property index maps are not re-allocated.
+	filterView envMessage
 	// subsEvaluated, subsMatched, duplicates and filterErrors describe the
 	// routing of the send, for telemetry.
 	subsEvaluated, subsMatched, duplicates, filterErrors int
 }
 
 type enqueueSnapshot struct {
-	pendingLen int
-	changedLen int
-	eventsLen  int
-	minTimerAt int64
+	pendingLen    int
+	changedLen    int
+	eventsLen     int
+	minTimerAt    int64
+	dedupWrites   int
+	subsEvaluated int
+	subsMatched   int
+	duplicates    int
+	filterErrors  int
 }
 
 func (c *enqueueCtx) snapshot() enqueueSnapshot {
 	return enqueueSnapshot{
-		pendingLen: len(c.pending),
-		changedLen: len(c.changed),
-		eventsLen:  len(c.events),
-		minTimerAt: c.minTimerAt,
+		pendingLen:    len(c.pending),
+		changedLen:    len(c.changed),
+		eventsLen:     len(c.events),
+		minTimerAt:    c.minTimerAt,
+		dedupWrites:   c.dedupWrites,
+		subsEvaluated: c.subsEvaluated,
+		subsMatched:   c.subsMatched,
+		duplicates:    c.duplicates,
+		filterErrors:  c.filterErrors,
 	}
 }
 
@@ -517,6 +652,10 @@ func (c *enqueueCtx) rollbackTo(s enqueueSnapshot) {
 	c.changed = c.changed[:s.changedLen]
 	c.events = c.events[:s.eventsLen]
 	c.minTimerAt = s.minTimerAt
+	c.subsEvaluated = s.subsEvaluated
+	c.subsMatched = s.subsMatched
+	c.duplicates = s.duplicates
+	c.filterErrors = s.filterErrors
 }
 
 type seqRange struct{ next, left int64 }
@@ -749,18 +888,22 @@ func (b *Broker) enqueue(c *enqueueCtx, e *Entity, m *outgoing, hops int) (int64
 			if err != nil {
 				return 0, err
 			}
-			view = &envMessage{
-				env:              env,
-				seq:              pubSeq,
-				originSeq:        m.originSeq,
-				enqueued:         visible.UTC(),
-				scheduled:        m.ScheduledEnqueueTime.UTC(),
-				partitionKey:     m.PartitionKey,
-				viaPartitionKey:  m.ViaPartitionKey,
-				deadLetterSource: m.deadLetterSource,
-				state:            state,
-				size:             len(m.Payload),
+			if hops == 0 {
+				view = &c.filterView
+			} else {
+				view = &envMessage{}
 			}
+			view.env = env
+			view.seq = pubSeq
+			view.originSeq = m.originSeq
+			view.enqueued = visible.UTC()
+			view.scheduled = m.ScheduledEnqueueTime.UTC()
+			view.partitionKey = m.PartitionKey
+			view.viaPartitionKey = m.ViaPartitionKey
+			view.deadLetterSource = m.deadLetterSource
+			view.state = state
+			view.size = len(m.Payload)
+			view.indexed = false
 		}
 		if expMs := expiry(visible, effectiveTTL(m.TimeToLive, e, sr.e)); expMs > 0 {
 			view.expiresAt = time.UnixMilli(expMs).UTC()
@@ -1066,7 +1209,11 @@ func (c *enqueueCtx) duplicate(e *Entity, m *outgoing) (bool, error) {
 	}
 	now := c.now.UnixMilli()
 	since := now - e.Properties.DuplicateDetectionHistoryTimeWindow.Milliseconds()
-	return c.tx.RecordMessageID(e.id, m.MessageID, now, since)
+	dup, err := c.tx.RecordMessageID(e.id, m.MessageID, now, since)
+	if err == nil && !dup {
+		c.dedupWrites++
+	}
+	return dup, err
 }
 
 // overQuota reports whether adding size bytes takes queue or topic e past

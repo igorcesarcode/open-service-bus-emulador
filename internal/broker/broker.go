@@ -221,7 +221,7 @@ func (b *Broker) readState(ctx context.Context) (map[string]*Entity, map[int64]*
 			}
 			e.state = b.newEntityState(e)
 			// Loaded entities may have pre-existing locks from before restart/swap.
-			e.state.needsDLQScan.Store(true)
+			e.state.markNeedsDLQScan()
 			entities[e.Path] = e
 			byID[e.id] = e
 		}
@@ -464,7 +464,7 @@ func (b *Broker) updateEntity(ctx context.Context, path string, props Properties
 	if updated.state != nil {
 		updated.state.touch(nowMs)
 		if props.MaxDeliveryCount < e.Properties.MaxDeliveryCount {
-			updated.state.needsDLQScan.Store(true)
+			updated.state.markNeedsDLQScan()
 		}
 	}
 	if updated.Topic != nil && updated.Topic.state != nil {
@@ -646,13 +646,10 @@ func (b *Broker) current(e *Entity) *Entity {
 // checking for messages, so no wakeup is missed.
 func (b *Broker) Changed(e *Entity) <-chan struct{} {
 	cur := b.current(e)
-	if cur != nil && cur.state != nil {
-		return cur.state.changed()
+	if cur == nil || cur.state == nil {
+		return closedChan
 	}
-	if e != nil && e.state != nil {
-		return e.state.changed()
-	}
-	return closedChan
+	return cur.state.changed()
 }
 
 func (b *Broker) notify(ids ...int64) {

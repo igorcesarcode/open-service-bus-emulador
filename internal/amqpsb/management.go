@@ -237,18 +237,8 @@ func (m *management) updateDisposition(ctx context.Context, req *request) (any, 
 		}
 		return nil, statusOK, nil
 	}
-	items := make([]broker.BatchSettlement, len(tokens))
-	for i, tok := range tokens {
-		items[i] = broker.BatchSettlement{Token: tok, Settlement: s}
-	}
-	errs, err := m.h.Broker.SettleBatch(ctx, m.addr, items)
-	if err != nil {
+	if err := m.h.Broker.SettleAll(ctx, m.addr, tokens, s); err != nil {
 		return nil, 0, err
-	}
-	for _, e := range errs {
-		if e != nil {
-			return nil, 0, e
-		}
 	}
 	return nil, statusOK, nil
 }

@@ -89,13 +89,19 @@ func (h *Handler) saslClaims(ctx context.Context) *auth.Claims {
 // AuthenticatePlain validates SASL PLAIN credentials (policy keyName + SAS key
 // or SharedAccessSignature token) against the given authorities. When
 // authentication is disabled on every authority, it accepts any credentials
-// and returns (nil, nil).
+// and returns (nil, nil). On multi-namespace servers where some namespaces have
+// authentication disabled and others have it enabled, valid credentials on
+// auth-enabled namespaces are preserved in the per-authority grant map while
+// non-matching credentials still succeed at SASL with empty grants so
+// unauthenticated namespaces remain reachable (and auth-enabled namespaces
+// still deny access on attach unless a CBS token is presented).
 func AuthenticatePlain(ctx context.Context, authorities []*auth.Authority, authcid, password string) (any, error) {
-	anyEnabled := false
+	var anyEnabled, anyDisabled bool
 	for _, a := range authorities {
-		if a.Enabled() {
+		if a != nil && a.Enabled() {
 			anyEnabled = true
-			break
+		} else {
+			anyDisabled = true
 		}
 	}
 	if !anyEnabled {
@@ -111,7 +117,7 @@ func AuthenticatePlain(ctx context.Context, authorities []*auth.Authority, authc
 	matched := make(map[*auth.Authority]*auth.Claims)
 	var lastErr error
 	for _, a := range authorities {
-		if !a.Enabled() {
+		if a == nil || !a.Enabled() {
 			continue
 		}
 		cl, err := authenticatePlainAuthority(ctx, a, authcid, password)
@@ -122,6 +128,9 @@ func AuthenticatePlain(ctx context.Context, authorities []*auth.Authority, authc
 		matched[a] = cl
 	}
 	if len(matched) == 0 {
+		if anyDisabled {
+			return matched, nil
+		}
 		if lastErr != nil {
 			return nil, lastErr
 		}

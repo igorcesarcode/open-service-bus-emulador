@@ -383,7 +383,7 @@ func (b *Broker) deadLetterLapsedMaxDelivery(tx *store.Tx, rt *routes, entityID 
 	}
 	st := e.state
 	if st.needsDLQScan.Load() {
-		return b.scanEntityMaxDelivery(tx, e, "", false, now, changed, minTimerAt)
+		return b.scanEntityMaxDelivery(tx, e, now, changed, minTimerAt)
 	}
 	seqs := st.finalLockSeqs("", false)
 	if len(seqs) == 0 {
@@ -401,7 +401,9 @@ func (b *Broker) deadLetterSessionMaxDelivery(tx *store.Tx, e *Entity, sessionID
 	}
 	st := e.state
 	if st.needsDLQScan.Load() {
-		return b.scanEntityMaxDelivery(tx, e, sessionID, true, now, changed, minTimerAt)
+		// Scan the whole entity once so pre-existing locks in every session
+		// are tracked into finalLocks and needsDLQScan can be cleared cleanly.
+		return b.scanEntityMaxDelivery(tx, e, now, changed, minTimerAt)
 	}
 	seqs := st.finalLockSeqs(sessionID, true)
 	if len(seqs) == 0 {
@@ -411,38 +413,41 @@ func (b *Broker) deadLetterSessionMaxDelivery(tx *store.Tx, e *Entity, sessionID
 }
 
 func (b *Broker) checkSeqsMaxDelivery(tx *store.Tx, e *Entity, seqs []int64, sessionID string, hasSession bool, now int64, changed *[]int64, minTimerAt *int64) error {
-	rows, err := tx.MessagesBySeq(e.id, store.SubqueueActive, seqs)
-	if err != nil {
-		return err
-	}
 	var stillLocked map[int64]bool
-	for _, m := range rows {
-		if hasSession && m.SessionID != sessionID {
-			continue
+	for start := 0; start < len(seqs); start += timerBatch {
+		end := min(start+timerBatch, len(seqs))
+		rows, err := tx.MessagesBySeq(e.id, store.SubqueueActive, seqs[start:end])
+		if err != nil {
+			return err
 		}
-		if m.LockToken != nil && m.LockedUntil > now {
-			if stillLocked == nil {
-				stillLocked = make(map[int64]bool, len(rows))
+		for _, m := range rows {
+			if hasSession && m.SessionID != sessionID {
+				continue
 			}
-			stillLocked[m.Seq] = true
-			continue
-		}
-		if m.LockToken != nil {
-			continue
-		}
-		if m.State == store.StateScheduled {
-			continue
-		}
-		if m.ExpiresAt != 0 && m.ExpiresAt <= now {
-			if err := b.expire(tx, e, m, changed, minTimerAt); err != nil {
-				return err
+			// Keep every still-locked row tracked regardless of LockedUntil:
+			// when >timerBatch locks lapse together, rows 501..N still carry a
+			// non-nil LockToken with LockedUntil <= now until batch 2 runs.
+			if m.LockToken != nil {
+				if stillLocked == nil {
+					stillLocked = make(map[int64]bool, len(rows))
+				}
+				stillLocked[m.Seq] = true
+				continue
 			}
-			continue
-		}
-		if int32(m.DeliveryCount) >= e.Properties.MaxDeliveryCount {
-			desc := fmt.Sprintf("Message could not be consumed after %d delivery attempts.", e.Properties.MaxDeliveryCount)
-			if err := b.deadLetter(tx, e, m, ReasonMaxDeliveryCount, desc, nil, changed, minTimerAt); err != nil {
-				return err
+			if m.State == store.StateScheduled {
+				continue
+			}
+			if m.ExpiresAt != 0 && m.ExpiresAt <= now {
+				if err := b.expire(tx, e, m, changed, minTimerAt); err != nil {
+					return err
+				}
+				continue
+			}
+			if int32(m.DeliveryCount) >= e.Properties.MaxDeliveryCount {
+				desc := fmt.Sprintf("Message could not be consumed after %d delivery attempts.", e.Properties.MaxDeliveryCount)
+				if err := b.deadLetter(tx, e, m, ReasonMaxDeliveryCount, desc, nil, changed, minTimerAt); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -459,7 +464,9 @@ func (b *Broker) checkSeqsMaxDelivery(tx *store.Tx, e *Entity, seqs []int64, ses
 	return nil
 }
 
-func (b *Broker) scanEntityMaxDelivery(tx *store.Tx, e *Entity, sessionID string, hasSession bool, now int64, changed *[]int64, minTimerAt *int64) error {
+func (b *Broker) scanEntityMaxDelivery(tx *store.Tx, e *Entity, now int64, changed *[]int64, minTimerAt *int64) error {
+	st := e.state
+	gen := st.dlqScanGeneration()
 	var (
 		fromSeq int64
 		retrack []trackedFinal
@@ -467,7 +474,6 @@ func (b *Broker) scanEntityMaxDelivery(tx *store.Tx, e *Entity, sessionID string
 	for {
 		rows, err := tx.Peek(store.PeekQuery{
 			EntityID: e.id, Subqueue: store.SubqueueActive,
-			Session: sessionID, HasSession: hasSession,
 			FromSeq: fromSeq, Limit: timerBatch,
 		})
 		if err != nil {
@@ -506,15 +512,7 @@ func (b *Broker) scanEntityMaxDelivery(tx *store.Tx, e *Entity, sessionID string
 		}
 		fromSeq = rows[len(rows)-1].Seq + 1
 	}
-	if !hasSession {
-		st := e.state
-		tx.AfterCommit(func() {
-			for _, f := range retrack {
-				st.trackFinalLock(f.seq, f.sessionID, f.token)
-			}
-			st.needsDLQScan.Store(false)
-		})
-	}
+	tx.AfterCommit(func() { st.completeDLQScan(gen, retrack) })
 	return nil
 }
 
@@ -855,6 +853,121 @@ func (b *Broker) SettleBatch(ctx context.Context, addr Address, items []BatchSet
 		}
 	}
 	return errs, nil
+}
+
+// SettleAll applies s to every lock token in tokens atomically in a single
+// database write transaction: either every token settles, or none do and the
+// first error (such as ErrLockLost) is returned. Used by $management
+// com.microsoft:update-disposition, which reports one status for all tokens.
+func (b *Broker) SettleAll(ctx context.Context, addr Address, tokens []LockToken, s Settlement) (err error) {
+	if len(tokens) == 0 {
+		return nil
+	}
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.settle_all", telemetry.Entity(addr.String()))
+		defer done(&err)
+	}
+	defer func() { b.request(addr.Entity, err) }()
+	e := b.current(addr.Entity)
+	if e == nil {
+		return fmt.Errorf("%w: %s", ErrEntityNotFound, addr)
+	}
+	addr.Entity = e
+	var (
+		changed    []int64
+		minTimerAt int64
+	)
+	err = b.store.Write(b.batching(ctx, e), func(tx *store.Tx) error {
+		now := b.nowMillis()
+		changed = changed[:0]
+		minTimerAt = 0
+		var finalUntrack []int64
+		trackFinal := e.state != nil && e.state.hasFinalLocks.Load()
+
+		if s.Kind == SettleComplete {
+			deleteIDs := make([]int64, 0, len(tokens))
+			var seen map[LockToken]struct{}
+			if len(tokens) > 16 {
+				seen = make(map[LockToken]struct{}, len(tokens))
+			}
+			for i, tok := range tokens {
+				if seen != nil {
+					if _, dup := seen[tok]; dup {
+						return fmt.Errorf("%w: lock %s is not held on %s", ErrLockLost, tok, addr)
+					}
+					seen[tok] = struct{}{}
+				} else {
+					for j := range i {
+						if tokens[j] == tok {
+							return fmt.Errorf("%w: lock %s is not held on %s", ErrLockLost, tok, addr)
+						}
+					}
+				}
+				m, err := b.lockedMessageWith(tx, addr, tok, now, false)
+				if err != nil {
+					return err
+				}
+				deleteIDs = append(deleteIDs, m.ID)
+				if trackFinal {
+					finalUntrack = append(finalUntrack, m.Seq)
+				}
+				if b.eventsOn() {
+					b.emit(tx, "complete", append(storedAttrs(e, m), slog.Int("delivery", m.DeliveryCount))...)
+				}
+				if telemetry.Enabled() {
+					tctx := context.Background()
+					telemetry.Record(tctx, telemetry.DeliveryCount, float64(m.DeliveryCount), attribute.Int("kind", int(SettleComplete)))
+					if m.LockedUntil > 0 && e.Properties.LockDuration > 0 {
+						held := time.Duration(now-(m.LockedUntil-e.Properties.LockDuration.Milliseconds())) * time.Millisecond
+						telemetry.Seconds(tctx, telemetry.LockHeld, held)
+					}
+				}
+			}
+			if err := tx.DeleteMessages(deleteIDs); err != nil {
+				return err
+			}
+		} else {
+			needPayload := settlementNeedsPayload(s)
+			for _, tok := range tokens {
+				m, err := b.lockedMessageWith(tx, addr, tok, now, needPayload)
+				if err != nil {
+					return err
+				}
+				if err := b.applySettlement(tx, e, addr.Subqueue, m, s, now, &changed, &minTimerAt); err != nil {
+					return err
+				}
+				if trackFinal {
+					finalUntrack = append(finalUntrack, m.Seq)
+				}
+			}
+		}
+		if len(finalUntrack) > 0 {
+			st := e.state
+			tx.AfterCommit(func() { st.untrackFinalSeqs(finalUntrack) })
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	b.notify(changed...)
+	if minTimerAt > 0 {
+		b.wakeIfBefore(minTimerAt)
+	}
+	if telemetry.Enabled() {
+		entAttr := telemetry.Entity(addr.String())
+		n := int64(len(tokens))
+		switch s.Kind {
+		case SettleComplete:
+			telemetry.Add(ctx, telemetry.MessagesCompleted, n, entAttr)
+		case SettleAbandon:
+			telemetry.Add(ctx, telemetry.MessagesAbandoned, n, entAttr)
+		case SettleDefer:
+			telemetry.Add(ctx, telemetry.MessagesDeferred, n, entAttr)
+		}
+	}
+	return nil
 }
 
 // Complete removes a locked message.

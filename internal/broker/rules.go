@@ -480,6 +480,11 @@ const (
 	annEnqueuedSeq      = encoding.Symbol("x-opt-enqueue-sequence-number")
 )
 
+// userPropIndexThreshold is the maximum number of application properties
+// scanned linearly before lazily indexing them into maps. Most Service Bus
+// messages carry <= 16 properties, so linear scan avoids map allocations.
+const userPropIndexThreshold = 16
+
 // envMessage exposes an encoded message to filters and actions.
 type envMessage struct {
 	env              *frames.Envelope
@@ -494,7 +499,8 @@ type envMessage struct {
 	state            int
 	size             int
 
-	// Lazy maps built only when len(env.ApplicationProperties) > 4.
+	// Lazy maps built only when len(env.ApplicationProperties) > userPropIndexThreshold,
+	// cleared and reused across messages in a batch.
 	indexed  bool
 	exactIdx map[string]int
 	lowerIdx map[string]int
@@ -509,12 +515,17 @@ func nonEmptyStr(s string) (any, bool) {
 
 func (m *envMessage) findUserProperty(name string) int {
 	props := m.env.ApplicationProperties
-	if len(props) <= 4 {
+	if len(props) <= userPropIndexThreshold {
 		return findProperty(props, name)
 	}
 	if !m.indexed {
-		m.exactIdx = make(map[string]int, len(props))
-		m.lowerIdx = make(map[string]int, len(props))
+		if m.exactIdx == nil {
+			m.exactIdx = make(map[string]int, len(props))
+			m.lowerIdx = make(map[string]int, len(props))
+		} else {
+			clear(m.exactIdx)
+			clear(m.lowerIdx)
+		}
 		for i, e := range props {
 			k, ok := e.Key.(string)
 			if !ok {

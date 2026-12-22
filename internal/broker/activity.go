@@ -38,9 +38,12 @@ type entityState struct {
 	finalLocks    map[int64]finalLockInfo // internal seq -> lock info
 	hasFinalLocks atomic.Bool
 	// needsDLQScan is set on load/SwapStore or when MaxDeliveryCount is
-	// lowered, forcing a one-time scan on the next lapsed-lock or session
-	// unlock sweep.
+	// lowered, forcing a one-time full-entity scan on the next lapsed-lock or
+	// session unlock sweep. dlqScanGen (guarded by finalMu) prevents a
+	// concurrent UpdateEntity from having its scan request cleared by an
+	// older scan's AfterCommit.
 	needsDLQScan atomic.Bool
+	dlqScanGen   uint64
 }
 
 func (b *Broker) newEntityState(e *Entity) *entityState {
@@ -130,6 +133,37 @@ func (s *entityState) untrackFinalSeqs(seqs []int64) {
 	}
 	if len(s.finalLocks) == 0 {
 		s.hasFinalLocks.Store(false)
+	}
+	s.finalMu.Unlock()
+}
+
+func (s *entityState) markNeedsDLQScan() {
+	s.finalMu.Lock()
+	s.dlqScanGen++
+	s.needsDLQScan.Store(true)
+	s.finalMu.Unlock()
+}
+
+func (s *entityState) dlqScanGeneration() uint64 {
+	s.finalMu.Lock()
+	gen := s.dlqScanGen
+	s.finalMu.Unlock()
+	return gen
+}
+
+func (s *entityState) completeDLQScan(gen uint64, retrack []trackedFinal) {
+	s.finalMu.Lock()
+	if len(retrack) > 0 {
+		if s.finalLocks == nil {
+			s.finalLocks = make(map[int64]finalLockInfo, len(retrack))
+		}
+		for _, f := range retrack {
+			s.finalLocks[f.seq] = finalLockInfo{sessionID: f.sessionID, token: f.token}
+		}
+		s.hasFinalLocks.Store(true)
+	}
+	if s.dlqScanGen == gen {
+		s.needsDLQScan.Store(false)
 	}
 	s.finalMu.Unlock()
 }

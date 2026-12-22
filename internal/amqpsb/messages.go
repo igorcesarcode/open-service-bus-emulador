@@ -29,17 +29,11 @@ const (
 // keeping the 16-byte Guid length expected by Azure SDKs).
 var zeroDeliveryTag = make([]byte, 16)
 
-// incomingMessage extracts the system properties the broker needs from an
-// encoded message in a single prefix pass (never decoding the body). Like
-// Service Bus, it assigns a message id to messages sent without one.
-func incomingMessage(payload []byte) (broker.IncomingMessage, error) {
-	im, _, err := incomingMessageWithTrace(payload, false)
-	return im, err
-}
-
-// incomingMessageWithTrace is incomingMessage, additionally extracting
-// Diagnostic-Id or traceparent from ApplicationProperties in the same pass
-// when needTrace is true.
+// incomingMessageWithTrace extracts the system properties the broker needs
+// from an encoded message in a single prefix pass (never decoding the body),
+// assigning a message id if absent, and additionally extracting Diagnostic-Id
+// or traceparent from ApplicationProperties in the same pass when needTrace is
+// true.
 func incomingMessageWithTrace(payload []byte, needTrace bool) (broker.IncomingMessage, string, error) {
 	info, err := frames.InspectIncoming(payload, needTrace)
 	if err != nil {

@@ -35,17 +35,43 @@ type receiver struct {
 	session *broker.SessionLock
 
 	// Non-blocking coalescing queue fed by link.OnSettleBatch on the frame
-	// loop and drained by runSettle.
-	settleMu    sync.Mutex
-	settleQueue []amqp.SettlementEvent
-	settleSig   chan struct{}
+	// loop and drained by runSettle. Transactional dispositions are enlisted
+	// synchronously in onSettleBatch and only their replies are queued here.
+	settleMu      sync.Mutex
+	settleQueue   []amqp.SettlementEvent
+	txnReplyQueue []amqp.SettlementReply
+	settleSig     chan struct{}
+
+	// Reusable settlement buffers owned exclusively by runSettle.
+	settleItems   []broker.BatchSettlement
+	settleIdx     []int
+	settleReplies []amqp.SettlementReply
 }
+
+// maxRetainedSettleCap bounds reusable settlement slice capacities retained on
+// a receiver across calls so a burst never pins oversized backing arrays.
+const maxRetainedSettleCap = 1024
 
 // startSettle wires OnSettleBatch on a PeekLock link and starts its single
 // settlement worker goroutine (zero goroutines/timers spawned per message).
 func (r *receiver) startSettle() {
 	r.settleSig = make(chan struct{}, 1)
-	r.link.OnSettleBatch = func(events []amqp.SettlementEvent) {
+	r.link.OnSettleBatch = r.onSettleBatch
+	go r.runSettle()
+}
+
+func (r *receiver) onSettleBatch(events []amqp.SettlementEvent) {
+	if len(events) == 0 {
+		return
+	}
+	hasTxn := false
+	for i := range events {
+		if _, ok := events[i].State.(*frames.TransactionalState); ok {
+			hasTxn = true
+			break
+		}
+	}
+	if !hasTxn {
 		r.settleMu.Lock()
 		r.settleQueue = append(r.settleQueue, events...)
 		r.settleMu.Unlock()
@@ -53,40 +79,115 @@ func (r *receiver) startSettle() {
 		case r.settleSig <- struct{}{}:
 		default:
 		}
+		return
 	}
-	go r.runSettle()
+
+	// Enlist transactional dispositions synchronously on the frame loop
+	// (pure in-memory tx.mu append) before returning so a pipelined Discharge
+	// on $coordinator can never race ahead of a prior transactional Disposition.
+	var (
+		txnReplies []amqp.SettlementReply
+		nonTxn     []amqp.SettlementEvent
+	)
+	ctx := r.link.Context()
+	sess := r.link.Session()
+	for _, ev := range events {
+		ts, isTxn := ev.State.(*frames.TransactionalState)
+		if !isTxn {
+			nonTxn = append(nonTxn, ev)
+			continue
+		}
+		tok, ok := parseDeliveryTag(ev.Tag)
+		var replyState frames.DeliveryState
+		if !ok {
+			replyState = &frames.Rejected{Error: amqp.NewError(amqp.CondInvalidField, "invalid delivery tag")}
+		} else {
+			replyState = r.h.enlistSettle(ctx, sess, ev.DeliveryID, r.addr, tok, ts)
+		}
+		if !ev.Settled {
+			// Leave delivery unsettled on the wire while the transaction is
+			// open so rollback permits a subsequent AMQP disposition.
+			txnReplies = append(txnReplies, amqp.SettlementReply{
+				DeliveryID: ev.DeliveryID,
+				State:      replyState,
+				Unsettled:  true,
+			})
+		}
+	}
+	if len(txnReplies) == 0 && len(nonTxn) == 0 {
+		return
+	}
+	r.settleMu.Lock()
+	if len(txnReplies) > 0 {
+		r.txnReplyQueue = append(r.txnReplyQueue, txnReplies...)
+	}
+	if len(nonTxn) > 0 {
+		r.settleQueue = append(r.settleQueue, nonTxn...)
+	}
+	r.settleMu.Unlock()
+	select {
+	case r.settleSig <- struct{}{}:
+	default:
+	}
 }
 
 func (r *receiver) runSettle() {
-	var scratch []amqp.SettlementEvent
+	var (
+		scratch    []amqp.SettlementEvent
+		txnScratch []amqp.SettlementReply
+	)
 	done := r.link.Context().Done()
 	for {
 		select {
 		case <-r.settleSig:
 		case <-done:
 			// Drain any dispositions queued immediately before detach/close.
-			r.drainSettle(&scratch)
+			r.drainSettle(&scratch, &txnScratch)
 			return
 		}
-		r.drainSettle(&scratch)
+		r.drainSettle(&scratch, &txnScratch)
 	}
 }
 
-func (r *receiver) drainSettle(buf *[]amqp.SettlementEvent) {
+func (r *receiver) drainSettle(buf *[]amqp.SettlementEvent, txnBuf *[]amqp.SettlementReply) {
 	for {
 		r.settleMu.Lock()
-		if len(r.settleQueue) == 0 {
+		if len(r.txnReplyQueue) == 0 && len(r.settleQueue) == 0 {
 			r.settleMu.Unlock()
 			return
 		}
-		batch := r.settleQueue
-		*buf = (*buf)[:0]
-		r.settleQueue = *buf
+		var txnReplies []amqp.SettlementReply
+		if len(r.txnReplyQueue) > 0 {
+			txnReplies = r.txnReplyQueue
+			*txnBuf = (*txnBuf)[:0]
+			r.txnReplyQueue = *txnBuf
+		}
+		var batch []amqp.SettlementEvent
+		if len(r.settleQueue) > 0 {
+			batch = r.settleQueue
+			*buf = (*buf)[:0]
+			r.settleQueue = *buf
+		}
 		r.settleMu.Unlock()
 
-		r.processSettleBatch(batch)
-		clear(batch)
-		*buf = batch[:0]
+		if len(txnReplies) > 0 {
+			r.link.ReplyDispositions(txnReplies)
+			clear(txnReplies)
+			if cap(txnReplies) <= maxRetainedSettleCap {
+				*txnBuf = txnReplies[:0]
+			} else {
+				*txnBuf = nil
+			}
+		}
+		if len(batch) > 0 {
+			r.processSettleBatch(batch)
+			clear(batch)
+			if cap(batch) <= maxRetainedSettleCap {
+				*buf = batch[:0]
+			} else {
+				*buf = nil
+			}
+		}
 	}
 }
 
@@ -94,15 +195,15 @@ func (r *receiver) processSettleBatch(events []amqp.SettlementEvent) {
 	if len(events) == 0 {
 		return
 	}
-	var (
-		replyBuf [64]amqp.SettlementReply
-		replies  []amqp.SettlementReply
-	)
-	if len(events) <= len(replyBuf) {
-		replies = replyBuf[:0]
-	} else {
-		replies = make([]amqp.SettlementReply, 0, len(events))
-	}
+	replies := r.settleReplies[:0]
+	defer func() {
+		clear(replies)
+		if cap(replies) <= maxRetainedSettleCap {
+			r.settleReplies = replies[:0]
+		} else {
+			r.settleReplies = nil
+		}
+	}()
 
 	var (
 		sctx   context.Context
@@ -120,60 +221,83 @@ func (r *receiver) processSettleBatch(events []amqp.SettlementEvent) {
 		return sctx
 	}
 
-	for i := 0; i < len(events); {
-		if ts, isTxn := events[i].State.(*frames.TransactionalState); isTxn {
-			ev := events[i]
-			i++
-			tok, ok := parseDeliveryTag(ev.Tag)
-			var replyState frames.DeliveryState
-			if !ok {
-				replyState = &frames.Rejected{Error: amqp.NewError(amqp.CondInvalidField, "invalid delivery tag")}
-			} else {
-				replyState = r.h.enlistSettle(r.link.Context(), r.link.Session(), ev.DeliveryID, r.addr, tok, ts)
-			}
-			if !ev.Settled {
-				// Leave delivery unsettled on the wire while the transaction is
-				// open so rollback permits a subsequent AMQP disposition.
-				replies = append(replies, amqp.SettlementReply{
-					DeliveryID: ev.DeliveryID,
-					State:      replyState,
-					Unsettled:  true,
-				})
-			}
-			continue
-		}
-
-		// Collect contiguous run of non-transactional events for one SettleBatch tx.
-		start := i
-		for i < len(events) {
-			if _, isTxn := events[i].State.(*frames.TransactionalState); isTxn {
-				break
-			}
-			i++
-		}
-		run := events[start:i]
-		replies = r.settleNonTxnRun(getSettleCtx(), run, replies)
-	}
-
+	replies = r.settleNonTxnRun(getSettleCtx, events, replies)
 	if len(replies) > 0 {
 		r.link.ReplyDispositions(replies)
 	}
 }
 
-func (r *receiver) settleNonTxnRun(ctx context.Context, run []amqp.SettlementEvent, replies []amqp.SettlementReply) []amqp.SettlementReply {
-	var (
-		itemBuf [64]broker.BatchSettlement
-		idxBuf  [64]int
-		items   []broker.BatchSettlement
-		itemIdx []int
-	)
-	if len(run) <= len(itemBuf) {
-		items = itemBuf[:0]
-		itemIdx = idxBuf[:0]
-	} else {
-		items = make([]broker.BatchSettlement, 0, len(run))
-		itemIdx = make([]int, 0, len(run))
+func (r *receiver) settleNonTxnRun(getCtx func() context.Context, run []amqp.SettlementEvent, replies []amqp.SettlementReply) []amqp.SettlementReply {
+	// Fast path for a single disposition: skip batch slice setup entirely.
+	if len(run) == 1 {
+		ev := run[0]
+		tok, ok := parseDeliveryTag(ev.Tag)
+		if !ok {
+			if !ev.Settled {
+				replies = append(replies, amqp.SettlementReply{
+					DeliveryID: ev.DeliveryID,
+					State:      &frames.Rejected{Error: amqp.NewError(amqp.CondInvalidField, "invalid delivery tag")},
+				})
+			}
+			return replies
+		}
+		s, terminal := settlementOf(ev.State)
+		if !terminal {
+			if !ev.Settled {
+				replies = append(replies, amqp.SettlementReply{
+					DeliveryID: ev.DeliveryID,
+					State:      ev.State,
+					Unsettled:  true,
+				})
+			}
+			return replies
+		}
+		ctx := getCtx()
+		var err error
+		if telemetry.Enabled() {
+			var terr error
+			var done func(*error)
+			ctx, done = telemetry.Operation(ctx, "amqp.disposition", telemetry.Entity(r.addr.String()),
+				attribute.String("amqp.outcome", outcomeName(ev.State)))
+			terr = r.h.settleSingle(ctx, r.addr, broker.BatchSettlement{Token: tok, Settlement: s})
+			done(&terr)
+			err = terr
+		} else {
+			err = r.h.settleSingle(ctx, r.addr, broker.BatchSettlement{Token: tok, Settlement: s})
+		}
+		if !ev.Settled {
+			var state frames.DeliveryState
+			switch {
+			case err != nil:
+				state = &frames.Rejected{Error: amqpError(err)}
+			case isRejectedState(ev.State):
+				state = acceptedState
+			default:
+				state = ev.State
+			}
+			replies = append(replies, amqp.SettlementReply{
+				DeliveryID: ev.DeliveryID,
+				State:      state,
+			})
+		}
+		return replies
 	}
+
+	items := r.settleItems[:0]
+	itemIdx := r.settleIdx[:0]
+	defer func() {
+		clear(items)
+		if cap(items) <= maxRetainedSettleCap {
+			r.settleItems = items[:0]
+		} else {
+			r.settleItems = nil
+		}
+		if cap(itemIdx) <= maxRetainedSettleCap {
+			r.settleIdx = itemIdx[:0]
+		} else {
+			r.settleIdx = nil
+		}
+	}()
 
 	var preReplies []amqp.SettlementReply
 	var preReplyAt []int
@@ -211,23 +335,29 @@ func (r *receiver) settleNonTxnRun(ctx context.Context, run []amqp.SettlementEve
 		batchErr  error
 	)
 	if len(items) == 1 {
+		ctx := getCtx()
 		if telemetry.Enabled() {
+			var terr error
 			var done func(*error)
 			ctx, done = telemetry.Operation(ctx, "amqp.disposition", telemetry.Entity(r.addr.String()),
 				attribute.String("amqp.outcome", outcomeName(run[itemIdx[0]].State)))
-			singleErr = r.h.settleSingle(ctx, r.addr, items[0])
-			done(&singleErr)
+			terr = r.h.settleSingle(ctx, r.addr, items[0])
+			done(&terr)
+			singleErr = terr
 		} else {
 			singleErr = r.h.settleSingle(ctx, r.addr, items[0])
 		}
 	} else if len(items) > 1 {
+		ctx := getCtx()
 		if telemetry.Enabled() {
+			var terr error
 			var done func(*error)
 			ctx, done = telemetry.Operation(ctx, "amqp.disposition", telemetry.Entity(r.addr.String()),
 				attribute.String("amqp.outcome", outcomeName(run[itemIdx[0]].State)),
 				attribute.Int("osb.count", len(items)))
-			errs, batchErr = r.h.Broker.SettleBatch(ctx, r.addr, items)
-			done(&batchErr)
+			errs, terr = r.h.Broker.SettleBatch(ctx, r.addr, items)
+			done(&terr)
+			batchErr = terr
 		} else {
 			errs, batchErr = r.h.Broker.SettleBatch(ctx, r.addr, items)
 		}

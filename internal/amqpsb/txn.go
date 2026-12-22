@@ -54,6 +54,7 @@ type txn struct {
 	deadline time.Time
 
 	mu            sync.Mutex
+	discharged    bool
 	ops           []broker.TxOp
 	deliveries    []settledDelivery
 	rollbackLocks []rollbackLock
@@ -92,7 +93,7 @@ func (h *Handler) txnTimeout() time.Duration {
 	return DefaultTxnTimeout
 }
 
-func (t *txnTable) declare(timeout time.Duration) *txn {
+func (t *txnTable) declare(timeout time.Duration) (*txn, []*txn) {
 	u := message.NewUUID()
 	id := make([]byte, len(u))
 	copy(id, u[:])
@@ -103,14 +104,17 @@ func (t *txnTable) declare(timeout time.Duration) *txn {
 	if t.txns == nil {
 		t.txns = map[string]*txn{}
 	}
-	// Forget the transactions nobody discharged.
+	// Forget the transactions nobody discharged and return them so the
+	// caller can release any deferred rollback locks outside t.mu.
+	var evicted []*txn
 	for k, old := range t.txns {
 		if now.After(old.deadline.Add(timeout)) {
 			delete(t.txns, k)
+			evicted = append(evicted, old)
 		}
 	}
 	t.txns[string(id)] = tx
-	return tx
+	return tx, evicted
 }
 
 func (t *txnTable) get(id []byte) *txn {
@@ -150,7 +154,8 @@ func (c *coordinator) HandleMessage(ctx context.Context, d *amqp.Delivery) frame
 	table := c.h.txnTable(ctx)
 	switch b := body.(type) {
 	case *frames.Declare:
-		tx := table.declare(c.h.txnTimeout())
+		tx, evicted := table.declare(c.h.txnTimeout())
+		c.h.releaseEvictedTxns(evicted)
 		return &frames.Declared{TxnID: tx.id}
 	case *frames.Discharge:
 		tx := table.take(b.TxnID)
@@ -158,9 +163,13 @@ func (c *coordinator) HandleMessage(ctx context.Context, d *amqp.Delivery) frame
 			return txnError(condTxnUnknownID, "the transaction is unknown or already discharged")
 		}
 		tx.mu.Lock()
+		tx.discharged = true
 		ops := tx.ops
 		deliveries := tx.deliveries
 		rollbackLocks := tx.rollbackLocks
+		tx.ops = nil
+		tx.deliveries = nil
+		tx.rollbackLocks = nil
 		tx.mu.Unlock()
 
 		if b.Fail {
@@ -203,6 +212,34 @@ func retireTxnDeliveries(deliveries []settledDelivery) {
 	for sess, ids := range bySess {
 		sess.RetireDeliveries(ids)
 	}
+}
+
+func (h *Handler) releaseEvictedTxns(evicted []*txn) {
+	if len(evicted) == 0 {
+		return
+	}
+	var locks []rollbackLock
+	for _, old := range evicted {
+		old.mu.Lock()
+		old.discharged = true
+		locks = append(locks, old.rollbackLocks...)
+		old.ops = nil
+		old.deliveries = nil
+		old.rollbackLocks = nil
+		old.mu.Unlock()
+	}
+	h.releaseRollbackLocks(locks)
+}
+
+func (h *Handler) releaseDeliveries(addr broker.Address, ds []*broker.Delivery) {
+	if len(ds) == 0 {
+		return
+	}
+	locks := make([]rollbackLock, len(ds))
+	for i, d := range ds {
+		locks[i] = rollbackLock{addr: addr, token: d.LockToken}
+	}
+	h.releaseRollbackLocks(locks)
 }
 
 func (h *Handler) releaseRollbackLocks(locks []rollbackLock) {
@@ -264,6 +301,9 @@ func (h *Handler) enlistSend(ctx context.Context, state *frames.TransactionalSta
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if tx.discharged {
+		return txnError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
 	if via != "" {
 		if _, err := tx.bind(via, true); err != nil || tx.scope != via {
 			return &frames.Rejected{Error: amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("send via %s: the transaction is bound to %s", via, tx.scope))}
@@ -298,6 +338,9 @@ func (h *Handler) enlistSettle(ctx context.Context, sess *amqp.Session, delivery
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if tx.discharged {
+		return txnError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
 	if _, err := tx.bind(addr.Entity.Path, true); err != nil || tx.scope != addr.Entity.Path {
 		return &frames.Rejected{Error: amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("the transaction is bound to %s, not %s", tx.scope, addr.Entity.DisplayPath()))}
 	}
@@ -314,6 +357,9 @@ func (h *Handler) enlistManagementSettle(ctx context.Context, txnID []byte, addr
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if tx.discharged {
+		return amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
 	if _, err := tx.bind(addr.Entity.Path, true); err != nil || tx.scope != addr.Entity.Path {
 		return amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("the transaction is bound to %s, not %s", tx.scope, addr.Entity.DisplayPath()))
 	}
@@ -331,6 +377,10 @@ func (h *Handler) enlistSchedule(ctx context.Context, txnID []byte, addr broker.
 		return nil, amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
 	}
 	tx.mu.Lock()
+	if tx.discharged {
+		tx.mu.Unlock()
+		return nil, amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
 	if _, err := tx.canBind(addr.Entity.Path, false); err != nil {
 		tx.mu.Unlock()
 		return nil, amqp.NewError(amqp.CondNotAllowed, err.Error())
@@ -348,6 +398,9 @@ func (h *Handler) enlistSchedule(ctx context.Context, txnID []byte, addr broker.
 
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
+	if tx.discharged {
+		return nil, amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
 	via, err := tx.bind(addr.Entity.Path, false)
 	if err != nil {
 		return nil, amqp.NewError(amqp.CondNotAllowed, err.Error())
@@ -369,8 +422,15 @@ func (h *Handler) enlistCancelScheduled(ctx context.Context, txnID []byte, addr 
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if _, err := tx.bind(addr.Entity.Path, false); err != nil {
-		return amqp.NewError(amqp.CondNotAllowed, err.Error())
+	if tx.discharged {
+		return amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
+	// Cancelling scheduled messages must target the transaction's bound entity
+	// (never cross-entity, even after a receive on another entity).
+	if tx.scope == "" {
+		tx.scope = addr.Entity.Path
+	} else if tx.scope != addr.Entity.Path {
+		return amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("the transaction is bound to %s, not %s", tx.scope, addr.Entity.DisplayPath()))
 	}
 	tx.ops = append(tx.ops, broker.TxCancelScheduled(addr, seqs))
 	return nil
@@ -385,6 +445,10 @@ func (h *Handler) enlistReceiveDeferred(ctx context.Context, txnID []byte, addr 
 		return nil, amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
 	}
 	tx.mu.Lock()
+	if tx.discharged {
+		tx.mu.Unlock()
+		return nil, amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
 	if _, err := tx.canBind(addr.Entity.Path, true); err != nil || (tx.scope != "" && tx.scope != addr.Entity.Path) {
 		scope := tx.scope
 		tx.mu.Unlock()
@@ -400,14 +464,15 @@ func (h *Handler) enlistReceiveDeferred(ctx context.Context, txnID []byte, addr 
 	}
 
 	tx.mu.Lock()
+	if tx.discharged {
+		tx.mu.Unlock()
+		h.releaseDeliveries(addr, ds)
+		return nil, amqp.NewError(condTxnUnknownID, "the transaction is unknown or already discharged")
+	}
 	if _, err := tx.bind(addr.Entity.Path, true); err != nil || tx.scope != addr.Entity.Path {
 		scope := tx.scope
 		tx.mu.Unlock()
-		locks := make([]rollbackLock, len(ds))
-		for i, d := range ds {
-			locks[i] = rollbackLock{addr: addr, token: d.LockToken}
-		}
-		h.releaseRollbackLocks(locks)
+		h.releaseDeliveries(addr, ds)
 		return nil, amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf("the transaction is bound to %s, not %s", scope, addr.Entity.DisplayPath()))
 	}
 	if mode == broker.ReceiveAndDelete {
