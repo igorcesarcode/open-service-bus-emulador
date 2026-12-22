@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -92,15 +94,32 @@ func TestPeekedTLSConnExposesConnectionState(t *testing.T) {
 	}
 }
 
-func TestIsWebSocketPath(t *testing.T) {
-	for path, want := range map[string]bool{
-		"/$servicebus/websocket":       true,
-		"/$servicebus/websocket/":      true,
-		"/$servicebus/websocket/extra": false,
-		"/orders":                      false,
+func TestWebSocketPathRouting(t *testing.T) {
+	srv, err := New(context.Background(), Options{Namespace: "primary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	h := srv.httpHandler()
+	for _, tc := range []struct {
+		path   string
+		wantWS bool
+	}{
+		{"/$servicebus/websocket", true},
+		{"/$servicebus/websocket/", true},
+		{"/$servicebus/websocket/extra", false},
+		{"/orders", false},
 	} {
-		if got := isWebSocketPath(path); got != want {
-			t.Errorf("isWebSocketPath(%q) = %v, want %v", path, got, want)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		h.ServeHTTP(rec, req)
+		// Plain HTTP GET without Upgrade header hits serveWebSocket and gets
+		// 426 Upgrade Required; non-WebSocket paths route to the namespace mux
+		// (404 for unknown entities, never 426 or 301).
+		gotWS := rec.Code == http.StatusUpgradeRequired
+		if gotWS != tc.wantWS {
+			t.Errorf("GET %q: status=%d (routed to websocket=%v), want websocket=%v", tc.path, rec.Code, gotWS, tc.wantWS)
 		}
 	}
 }

@@ -18,12 +18,6 @@ const (
 	webSocketProtocolFinal = "amqp"
 )
 
-// isWebSocketPath reports whether path is the AMQP-over-WebSocket endpoint,
-// with or without a trailing slash.
-func isWebSocketPath(path string) bool {
-	return path == webSocketPath || path == webSocketPath+"/"
-}
-
 // serveWebSocket serves an AMQP connection carried by WebSocket binary
 // messages.
 func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request) {

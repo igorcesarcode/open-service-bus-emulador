@@ -694,6 +694,7 @@ func TestWave3MultiFrameReceiveCapacityAndIntegrity(t *testing.T) {
 		Handler: &w3Handler{
 			attachReceiver: func(ctx context.Context, l *ReceiverLink) (MessageHandler, error) {
 				return MessageHandlerFunc(func(ctx context.Context, d *Delivery) frames.DeliveryState {
+					d.DetachPayload()
 					gotCh <- d
 					return &frames.Accepted{}
 				}), nil
@@ -727,5 +728,128 @@ func TestWave3MultiFrameReceiveCapacityAndIntegrity(t *testing.T) {
 	}
 	if _, ok := p.readFrame().Body.(*frames.Disposition); !ok {
 		t.Fatal("expected Disposition")
+	}
+}
+
+// Wave 4: pooled single-frame & multi-frame assembly buffers release cleanly on
+// handler return, detach safely when retained, grow across pool classes, and
+// clean up on abort/oversize without aliasing or races.
+func TestWave4PooledDeliveryReleaseDetachAndGrowth(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		detached [][]byte
+		seen     int
+	)
+	doneCh := make(chan struct{}, 16)
+	srv := &Server{
+		MaxMessageSize: 32 * 1024,
+		Handler: &w3Handler{
+			attachReceiver: func(ctx context.Context, l *ReceiverLink) (MessageHandler, error) {
+				return MessageHandlerFunc(func(ctx context.Context, d *Delivery) frames.DeliveryState {
+					mu.Lock()
+					seen++
+					// Detach even-numbered deliveries to retain their payloads;
+					// leave odd-numbered deliveries attached so ReceiverLink
+					// releases their pooled buffers immediately after return.
+					if d.ID%2 == 0 {
+						d.DetachPayload()
+						detached = append(detached, d.Payload)
+					} else {
+						// Verify content inside handler before automatic release.
+						if len(d.Payload) == 0 {
+							t.Errorf("delivery %d empty payload", d.ID)
+						}
+					}
+					mu.Unlock()
+					doneCh <- struct{}{}
+					return &frames.Accepted{}
+				}), nil
+			},
+		},
+	}
+	p := newW3Pipe(t, srv)
+	p.openAndBegin(65536, 5000)
+
+	zero := uint32(0)
+	p.writeFrame(0, &frames.Attach{
+		Name: "tx", Handle: 0, Role: frames.RoleSender,
+		Target: &frames.Target{Address: "q"}, InitialDeliveryCount: &zero,
+	}, nil)
+	p.readFrame() // Attach
+	p.readFrame() // Flow
+
+	// 1. Multi-frame delivery growing across 3 pool classes (3KB + 3KB + 6KB + 6KB = 18KB),
+	//    detached by handler (ID 0).
+	id0 := uint32(0)
+	p0a := bytes.Repeat([]byte("A"), 3072)
+	p0b := bytes.Repeat([]byte("B"), 3072)
+	p0c := bytes.Repeat([]byte("C"), 6144)
+	p0d := bytes.Repeat([]byte("D"), 6144)
+	want0 := bytes.Join([][]byte{p0a, p0b, p0c, p0d}, nil)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, DeliveryID: &id0, DeliveryTag: []byte("t0"), MessageFormat: &zero, More: true}, p0a)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, More: true}, p0b)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, More: true}, p0c)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, More: false}, p0d)
+	<-doneCh
+	if _, ok := p.readFrame().Body.(*frames.Disposition); !ok {
+		t.Fatal("expected Disposition for ID 0")
+	}
+
+	// 2. Aborted multi-frame delivery (must release partial buffer and not deliver).
+	idAbort := uint32(99)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, DeliveryID: &idAbort, DeliveryTag: []byte("ta"), MessageFormat: &zero, More: true}, bytes.Repeat([]byte("X"), 4096))
+	p.writeFrame(0, &frames.Transfer{Handle: 0, Aborted: true}, nil)
+
+	// 3. Oversized multi-frame delivery (> 32KB MaxMessageSize -> rejected, buffer released).
+	idOver := uint32(1)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, DeliveryID: &idOver, DeliveryTag: []byte("to"), MessageFormat: &zero, More: true}, bytes.Repeat([]byte("O"), 20*1024))
+	p.writeFrame(0, &frames.Transfer{Handle: 0, More: false}, bytes.Repeat([]byte("O"), 20*1024))
+	fOver := p.readFrame()
+	if disp, ok := fOver.Body.(*frames.Disposition); !ok {
+		t.Fatalf("expected Disposition for oversized delivery, got %T", fOver.Body)
+	} else if _, isRej := disp.State.(*frames.Rejected); !isRej {
+		t.Fatalf("expected Rejected for oversized delivery, got %T", disp.State)
+	}
+
+	// 4. Subsequent single-frame (ID 2 detached, ID 3 released) and multi-frame (ID 4 detached, ID 5 released)
+	//    deliveries reuse released pooled buffers without corrupting earlier detached payloads.
+	want2 := bytes.Repeat([]byte("2"), 1500)
+	id2 := uint32(2)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, DeliveryID: &id2, DeliveryTag: []byte("t2"), MessageFormat: &zero}, want2)
+	<-doneCh
+	p.readFrame()
+
+	id3 := uint32(3)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, DeliveryID: &id3, DeliveryTag: []byte("t3"), MessageFormat: &zero}, bytes.Repeat([]byte("3"), 1500))
+	<-doneCh
+	p.readFrame()
+
+	want4 := bytes.Join([][]byte{bytes.Repeat([]byte("4"), 5000), bytes.Repeat([]byte("5"), 5000)}, nil)
+	id4 := uint32(4)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, DeliveryID: &id4, DeliveryTag: []byte("t4"), MessageFormat: &zero, More: true}, want4[:5000])
+	p.writeFrame(0, &frames.Transfer{Handle: 0, More: false}, want4[5000:])
+	<-doneCh
+	p.readFrame()
+
+	id5 := uint32(5)
+	p.writeFrame(0, &frames.Transfer{Handle: 0, DeliveryID: &id5, DeliveryTag: []byte("t5"), MessageFormat: &zero, More: true}, bytes.Repeat([]byte("6"), 5000))
+	p.writeFrame(0, &frames.Transfer{Handle: 0, More: false}, bytes.Repeat([]byte("7"), 5000))
+	<-doneCh
+	p.readFrame()
+
+	// Verify all detached payloads remained completely intact after pool reuse!
+	mu.Lock()
+	defer mu.Unlock()
+	if seen != 5 || len(detached) != 3 {
+		t.Fatalf("seen=%d detached=%d, want 5 and 3", seen, len(detached))
+	}
+	if !bytes.Equal(detached[0], want0) {
+		t.Errorf("detached multi-frame ID 0 corrupted (len=%d)", len(detached[0]))
+	}
+	if !bytes.Equal(detached[1], want2) {
+		t.Errorf("detached single-frame ID 2 corrupted (len=%d)", len(detached[1]))
+	}
+	if !bytes.Equal(detached[2], want4) {
+		t.Errorf("detached multi-frame ID 4 corrupted (len=%d)", len(detached[2]))
 	}
 }

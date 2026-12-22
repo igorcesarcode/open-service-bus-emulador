@@ -114,6 +114,7 @@ func (r *ReceiverLink) start() {
 			select {
 			case d := <-r.deliveries:
 				state := r.handler.HandleMessage(r.ctx, d)
+				d.Release()
 				if state == nil {
 					state = &frames.Accepted{}
 				}
@@ -149,6 +150,9 @@ func (r *ReceiverLink) runBatch(bh BatchMessageHandler) {
 		}
 	process:
 		states := bh.HandleMessages(r.ctx, ds)
+		for _, d := range ds {
+			d.Release()
+		}
 		r.session.conn.post(func() { r.completeBatch(ds, states) })
 	}
 }
@@ -177,7 +181,7 @@ func (r *ReceiverLink) sendFlow() error {
 	}, nil)
 }
 
-func (r *ReceiverLink) handleTransfer(t *frames.Transfer) error {
+func (r *ReceiverLink) handleTransfer(t *frames.Transfer, f *frames.Frame) error {
 	if r.partial == nil {
 		if r.peerCredit == 0 {
 			return r.session.detachLink(r, NewError(CondTransferLimitExceeded, "transfer without credit"))
@@ -193,39 +197,64 @@ func (r *ReceiverLink) handleTransfer(t *frames.Transfer) error {
 	}
 	d := r.partial
 	if t.Aborted {
+		d.Release()
 		r.partial = nil
 		return nil
 	}
 	d.Settled = d.Settled || t.Settled
 	if !d.oversized {
+		limit := r.maxMessageSize()
 		if d.Payload == nil {
-			if !t.More {
-				// The whole delivery is in this frame, whose buffer nothing
-				// else uses: keep the slice instead of copying it.
+			if limit > 0 && uint64(len(t.Payload)) > limit {
+				d.oversized = true
+				d.Payload = nil
+			} else if !t.More {
+				// Single-frame delivery: adopt the frame's buffer (and pool
+				// ownership, if any) directly with zero copy.
 				d.Payload = t.Payload
+				if f != nil {
+					d.pooled = f.TakePooled()
+				}
 			} else {
-				// Multi-frame delivery: pre-size to 2x the first chunk so
-				// 2-frame messages assemble in one allocation without
-				// over-allocating 128KB for small multi-frame deliveries.
+				// Multi-frame delivery: assemble into a pooled buffer pre-sized
+				// to 2x the first chunk so 2-frame messages assemble without
+				// reallocation and without over-allocating for small messages.
 				preCap := len(t.Payload) * 2
-				if limit := r.maxMessageSize(); limit > 0 && uint64(preCap) > limit {
+				if limit > 0 && uint64(preCap) > limit {
 					preCap = int(limit)
 				}
 				if preCap < len(t.Payload) {
 					preCap = len(t.Payload)
 				}
-				buf := make([]byte, len(t.Payload), preCap)
-				copy(buf, t.Payload)
+				buf, pb := frames.GetBuffer(preCap)
+				buf = append(buf, t.Payload...)
 				d.Payload = buf
+				d.pooled = pb
 			}
 		} else {
-			d.Payload = append(d.Payload, t.Payload...)
-		}
-		if limit := r.maxMessageSize(); limit > 0 && uint64(len(d.Payload)) > limit {
-			// The rest of the delivery is read and dropped; the delivery is
-			// rejected once complete, and the link stays usable.
-			d.oversized = true
-			d.Payload = nil
+			need := len(d.Payload) + len(t.Payload)
+			if limit > 0 && uint64(need) > limit {
+				// The rest of the delivery is read and dropped; the delivery is
+				// rejected once complete, and the link stays usable.
+				d.Release()
+				d.oversized = true
+				d.Payload = nil
+			} else if need <= cap(d.Payload) {
+				d.Payload = append(d.Payload, t.Payload...)
+			} else {
+				newCap := max(need, cap(d.Payload)*2)
+				if limit > 0 && uint64(newCap) > limit {
+					newCap = int(limit)
+				}
+				next, pb := frames.GetBuffer(newCap)
+				next = append(next, d.Payload...)
+				next = append(next, t.Payload...)
+				oldTag := d.Tag
+				d.Release()
+				d.Tag = oldTag
+				d.Payload = next
+				d.pooled = pb
+			}
 		}
 	}
 	if t.More {

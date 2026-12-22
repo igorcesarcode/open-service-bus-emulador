@@ -43,6 +43,7 @@ func (h *testHandler) AttachReceiver(ctx context.Context, l *amqp.ReceiverLink) 
 		return nil, amqp.NewError(amqp.CondNotFound, "refused "+l.Address())
 	}
 	return amqp.MessageHandlerFunc(func(ctx context.Context, d *amqp.Delivery) frames.DeliveryState {
+		d.DetachPayload()
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.received = append(h.received, d.Payload)

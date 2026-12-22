@@ -284,10 +284,10 @@ func openWriteDB(path string) (*sql.DB, error) {
 		"busy_timeout(10000)",
 		"foreign_keys(ON)",
 		"temp_store(MEMORY)",
-		"cache_size(-262144)",
-		"mmap_size(536870912)",
-		"wal_autocheckpoint(8000)",
-		"journal_size_limit(134217728)",
+		"cache_size(-65536)",
+		"mmap_size(268435456)",
+		"wal_autocheckpoint(4000)",
+		"journal_size_limit(67108864)",
 	} {
 		q.Add("_pragma", p)
 	}
@@ -302,7 +302,7 @@ func openReadDB(path string, conns int) (*sql.DB, error) {
 		"busy_timeout(10000)",
 		"temp_store(MEMORY)",
 		"cache_size(-16384)",
-		"mmap_size(536870912)",
+		"mmap_size(268435456)",
 	} {
 		q.Add("_pragma", p)
 	}
@@ -372,7 +372,7 @@ func (s *Store) Close() error {
 }
 
 // maxGroup is the most writes committed together.
-const maxGroup = 32
+const maxGroup = 64
 
 type soloKey struct{}
 
@@ -1057,7 +1057,13 @@ func (t *Tx) execPrepared(h *connHandle, id stmtID, n int) (driver.Result, error
 	if t.rec != nil {
 		recArgs = make([]any, n)
 		for i := range n {
-			recArgs[i] = h.nv[i].Value
+			v := h.nv[i].Value
+			if b, ok := v.([]byte); ok && len(b) > 0 {
+				cp := make([]byte, len(b))
+				copy(cp, b)
+				v = cp
+			}
+			recArgs[i] = v
 		}
 	}
 	res, err := h.execPreparedNV(id, n)

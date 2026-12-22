@@ -143,6 +143,7 @@ type coordinator struct {
 // HandleMessage implements amqp.MessageHandler: it declares and discharges
 // transactions.
 func (c *coordinator) HandleMessage(ctx context.Context, d *amqp.Delivery) frames.DeliveryState {
+	d.DetachPayload()
 	msg, err := d.Message()
 	if err != nil {
 		return &frames.Rejected{Error: amqp.NewError(amqp.CondDecodeError, err.Error())}

@@ -199,14 +199,14 @@ func (s *Session) write(body frames.Body, payload []byte) error {
 	return s.conn.writeFrame(frames.TypeAMQP, s.outChannel, body, payload)
 }
 
-func (s *Session) handleFrame(body frames.Body) error {
-	switch b := body.(type) {
+func (s *Session) handleFrame(f *frames.Frame) error {
+	switch b := f.Body.(type) {
 	case *frames.Attach:
 		return s.handleAttach(b)
 	case *frames.Flow:
 		return s.handleFlow(b)
 	case *frames.Transfer:
-		return s.handleTransfer(b)
+		return s.handleTransfer(b, f)
 	case *frames.Disposition:
 		return s.handleDisposition(b)
 	case *frames.Detach:
@@ -217,7 +217,7 @@ func (s *Session) handleFrame(body frames.Body) error {
 		delete(s.conn.sessionsOut, s.outChannel)
 		return s.write(&frames.End{}, nil)
 	}
-	return &connError{NewError(CondIllegalState, fmt.Sprintf("unexpected %T on session", body))}
+	return &connError{NewError(CondIllegalState, fmt.Sprintf("unexpected %T on session", f.Body))}
 }
 
 func (s *Session) freeHandle() uint32 {
@@ -265,6 +265,12 @@ func (s *Session) unregister(e linkEndpoint) {
 			delete(s.byName, sl.name)
 		}
 		s.mu.Unlock()
+	}
+	if rl, ok := e.(*ReceiverLink); ok {
+		if rl.partial != nil {
+			rl.partial.Release()
+			rl.partial = nil
+		}
 	}
 	l.cancel()
 }
@@ -450,7 +456,7 @@ func (s *Session) flushAll() error {
 	return nil
 }
 
-func (s *Session) handleTransfer(t *frames.Transfer) error {
+func (s *Session) handleTransfer(t *frames.Transfer, f *frames.Frame) error {
 	if s.incomingWindow == 0 {
 		return &sessionError{NewError(CondWindowViolation, "transfer beyond incoming window")}
 	}
@@ -473,7 +479,7 @@ func (s *Session) handleTransfer(t *frames.Transfer) error {
 	if !ok {
 		return &sessionError{NewError(CondErrantLink, "transfer on a link where the peer is the receiver")}
 	}
-	return r.handleTransfer(t)
+	return r.handleTransfer(t, f)
 }
 
 // isTerminalState reports whether st is a terminal delivery outcome.

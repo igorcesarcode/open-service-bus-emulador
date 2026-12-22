@@ -583,7 +583,7 @@ func (c *conn) handleFrame(f frames.Frame) error {
 	if !ok {
 		return &connError{NewError(CondIllegalState, fmt.Sprintf("frame %T on unattached channel %d", f.Body, f.Channel))}
 	}
-	if err := s.handleFrame(f.Body); err != nil {
+	if err := s.handleFrame(&f); err != nil {
 		var se *sessionError
 		if errors.As(err, &se) {
 			return c.endSession(s, se.err)

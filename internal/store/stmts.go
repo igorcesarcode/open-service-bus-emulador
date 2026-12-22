@@ -673,7 +673,7 @@ func (h *connHandle) doRawExecDyn(dc any) error {
 	return err
 }
 
-func (h *connHandle) doRawQueryOne(dc any) error {
+func (h *connHandle) doRawQueryOne(dc any) (retErr error) {
 	st, err := h.rawStmtLocked(dc, h.callID)
 	if err != nil {
 		return err
@@ -682,29 +682,30 @@ func (h *connHandle) doRawQueryOne(dc any) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if cerr := rows.Close(); cerr != nil && retErr == nil {
+			h.clearScanVals(h.callCols)
+			h.callFound = false
+			retErr = cerr
+		}
+	}()
 	vals := h.prepScanVals(h.callCols)
 	nerr := rows.Next(vals)
-	cerr := rows.Close()
 	if nerr == io.EOF {
 		h.clearScanVals(h.callCols)
 		h.callFound = false
-		return cerr
+		return nil
 	}
 	if nerr != nil {
 		h.clearScanVals(h.callCols)
 		h.callFound = false
 		return nerr
 	}
-	if cerr != nil {
-		h.clearScanVals(h.callCols)
-		h.callFound = false
-		return cerr
-	}
 	h.callFound = true
 	return nil
 }
 
-func (h *connHandle) doRawQuery(dc any) error {
+func (h *connHandle) doRawQuery(dc any) (retErr error) {
 	st, err := h.rawStmtLocked(dc, h.callID)
 	if err != nil {
 		return err
@@ -713,15 +714,15 @@ func (h *connHandle) doRawQuery(dc any) error {
 	if err != nil {
 		return err
 	}
-	err = h.callRowFn(rows)
-	cerr := rows.Close()
-	if err != nil {
-		return err
-	}
-	return cerr
+	defer func() {
+		if cerr := rows.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
+	return h.callRowFn(rows)
 }
 
-func (h *connHandle) doRawQueryDyn(dc any) error {
+func (h *connHandle) doRawQueryDyn(dc any) (retErr error) {
 	var (
 		st  driver.Stmt
 		err error
@@ -742,12 +743,12 @@ func (h *connHandle) doRawQueryDyn(dc any) error {
 	if err != nil {
 		return err
 	}
-	err = h.callRowFn(rows)
-	cerr := rows.Close()
-	if err != nil {
-		return err
-	}
-	return cerr
+	defer func() {
+		if cerr := rows.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
+	return h.callRowFn(rows)
 }
 
 func (h *connHandle) doRawScanMsgs(dc any) error {
@@ -778,6 +779,13 @@ func (h *connHandle) doRawScanMsgs(dc any) error {
 	if err != nil {
 		return err
 	}
+	rowsClosed := false
+	defer func() {
+		if !rowsClosed {
+			h.clearScanVals(17)
+			_ = rows.Close()
+		}
+	}()
 
 	vals := h.prepScanVals(17)
 	var (
@@ -840,6 +848,7 @@ func (h *connHandle) doRawScanMsgs(dc any) error {
 		backing = append(backing, cur)
 	}
 	h.clearScanVals(17)
+	rowsClosed = true
 	closeErr := rows.Close()
 	if scanErr != nil {
 		return scanErr
@@ -875,22 +884,34 @@ func (h *connHandle) doRawScanMsgs(dc any) error {
 			if err != nil {
 				return err
 			}
-			nerr := brows.Next(bvals[:])
-			if nerr == nil {
-				out[idx].Payload = asBytes(bvals[0])
+			payload, err := readBlobRow(brows, &bvals)
+			if err != nil {
+				return err
 			}
-			bvals[0] = nil
-			cerr := brows.Close()
-			if nerr != nil && nerr != io.EOF {
-				return nerr
-			}
-			if cerr != nil {
-				return cerr
+			if payload != nil {
+				out[idx].Payload = payload
 			}
 		}
 	}
 	h.scanMsgsOut = out
 	return nil
+}
+
+func readBlobRow(brows driver.Rows, bvals *[1]driver.Value) (b []byte, retErr error) {
+	defer func() {
+		bvals[0] = nil
+		if cerr := brows.Close(); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
+	nerr := brows.Next(bvals[:])
+	if nerr == nil {
+		return asBytes(bvals[0]), nil
+	}
+	if nerr == io.EOF {
+		return nil, nil
+	}
+	return nil, nerr
 }
 
 func (h *connHandle) doRawCloseStmts(dc any) error {

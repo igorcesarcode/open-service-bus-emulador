@@ -339,7 +339,9 @@ func (h *Handler) enqueue(ctx context.Context, addr, via string, d *amqp.Deliver
 		return &frames.Rejected{Error: amqp.NewError(amqp.CondDecodeError, err.Error())}
 	}
 	if ts, ok := d.State.(*frames.TransactionalState); ok {
-		// The messages wait in the transaction until it commits.
+		// The messages wait in the transaction until it commits, so detach the
+		// delivery buffer before ReceiverLink releases it on return.
+		d.DetachPayload()
 		target, err := h.Broker.Resolve(addr)
 		if err != nil {
 			return &frames.Rejected{Error: amqpError(err)}

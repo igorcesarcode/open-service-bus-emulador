@@ -29,6 +29,10 @@ type Handler interface {
 // MessageHandler processes the deliveries of one receiving link. Calls for
 // a link are sequential and in delivery order. The returned state is sent
 // to the peer as the delivery outcome unless the peer settled it already.
+//
+// Delivery.Payload may be backed by a pooled buffer that ReceiverLink releases
+// once HandleMessage returns; handlers that retain slices referencing
+// Delivery.Payload after returning must call Delivery.DetachPayload first.
 type MessageHandler interface {
 	HandleMessage(ctx context.Context, d *Delivery) frames.DeliveryState
 }
@@ -37,6 +41,9 @@ type MessageHandler interface {
 // to process multiple buffered deliveries on a receiving link in strict
 // delivery order in a single call. The returned slice must have the same
 // length as ds; nil entries default to *frames.Accepted.
+//
+// Like HandleMessage, handlers that retain slices referencing any delivery's
+// Payload past HandleMessages returning must call Delivery.DetachPayload first.
 type BatchMessageHandler interface {
 	MessageHandler
 	HandleMessages(ctx context.Context, ds []*Delivery) []frames.DeliveryState
@@ -65,6 +72,9 @@ type Delivery struct {
 	Payload []byte
 
 	link *ReceiverLink
+	// pooled holds a transfer/assembly buffer released when the handler returns
+	// unless ownership was detached via DetachPayload.
+	pooled *frames.PooledBuf
 	// oversized marks a delivery past the link's maximum message size,
 	// whose payload is dropped.
 	oversized bool
@@ -72,6 +82,29 @@ type Delivery struct {
 
 // Link returns the link the delivery arrived on.
 func (d *Delivery) Link() *ReceiverLink { return d.link }
+
+// DetachPayload transfers ownership of d.Payload (and d.Tag) to the caller so
+// Delivery.Release will not recycle the backing buffer. Call this before
+// returning from HandleMessage or HandleMessages whenever any slice aliasing
+// d.Payload may outlive the handler call.
+func (d *Delivery) DetachPayload() {
+	if d != nil {
+		d.pooled = nil
+	}
+}
+
+// Release returns any pooled buffer backing d.Payload to the pool. It is safe
+// to call multiple times, on nil, or after DetachPayload.
+func (d *Delivery) Release() {
+	if d == nil || d.pooled == nil {
+		return
+	}
+	pb := d.pooled
+	d.pooled = nil
+	d.Payload = nil
+	d.Tag = nil
+	pb.Release()
+}
 
 // Message decodes the payload.
 func (d *Delivery) Message() (*frames.Message, error) {

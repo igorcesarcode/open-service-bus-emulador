@@ -145,7 +145,8 @@ type batchHandler struct {
 	batches []int
 	ids     []uint32
 	decide  func(d *amqp.Delivery) frames.DeliveryState
-	gate    chan struct{} // if non-nil, first batch waits for gate to ensure multiple deliveries queue
+	onEnter func()        // if non-nil, invoked before blocking on gate
+	gate    chan struct{} // if non-nil, waits for gate to ensure subsequent deliveries queue
 }
 
 func (b *batchHandler) HandleMessage(ctx context.Context, d *amqp.Delivery) frames.DeliveryState {
@@ -154,6 +155,9 @@ func (b *batchHandler) HandleMessage(ctx context.Context, d *amqp.Delivery) fram
 
 func (b *batchHandler) HandleMessages(ctx context.Context, ds []*amqp.Delivery) []frames.DeliveryState {
 	if b.gate != nil {
+		if b.onEnter != nil {
+			b.onEnter()
+		}
 		<-b.gate
 	}
 	b.mu.Lock()
@@ -188,8 +192,11 @@ func (h *customHandler) AttachSender(ctx context.Context, l *amqp.SenderLink) er
 
 func TestBatchMessageHandlerAndRangedDisposition(t *testing.T) {
 	gate := make(chan struct{})
+	entered := make(chan struct{})
+	var enterOnce sync.Once
 	bh := &batchHandler{
-		gate: gate,
+		onEnter: func() { enterOnce.Do(func() { close(entered) }) },
+		gate:    gate,
 		decide: func(d *amqp.Delivery) frames.DeliveryState {
 			switch d.ID {
 			case 2:
@@ -228,15 +235,23 @@ func TestBatchMessageHandlerAndRangedDisposition(t *testing.T) {
 		t.Fatal("expected initial Flow credit")
 	}
 
-	// Pipeline 6 deliveries (IDs 0..5) before releasing gate:
-	// 0: Accepted, 1: Accepted -> coalesced [0..1]
-	// 2: Rejected -> single [2]
-	// 3: Released, 4: Released -> coalesced [3..4]
-	// 5: Accepted -> single [5]
-	// Note: ID 0 enters runBatch first and blocks on gate while IDs 1..5 buffer
-	// into r.deliveries, so IDs 1..5 are guaranteed to be processed in one batch.
+	// Send delivery 0 first and wait until runBatch has popped it and parked on
+	// gate. Then pipeline deliveries 1..5 followed by an Echo Flow on the same
+	// connection; receiving the Echo Flow proves the frame loop has enqueued all
+	// 5 deliveries into r.deliveries before we unblock delivery 0, so IDs 1..5
+	// deterministically execute in a single HandleMessages batch:
+	//   1: Accepted, 2: Rejected, 3..4: coalesced Released [3..4], 5: Accepted.
 	payload, _ := frames.MarshalMessage(&frames.Message{Data: [][]byte{[]byte("m")}})
-	for i := range uint32(6) {
+	id0 := uint32(0)
+	pc.writeFrame(frames.TypeAMQP, 0, &frames.Transfer{
+		Handle:        0,
+		DeliveryID:    &id0,
+		DeliveryTag:   []byte{0},
+		MessageFormat: &zero,
+	}, payload)
+	<-entered
+
+	for i := uint32(1); i < 6; i++ {
 		id := i
 		pc.queueFrame(frames.TypeAMQP, 0, &frames.Transfer{
 			Handle:        0,
@@ -245,10 +260,17 @@ func TestBatchMessageHandlerAndRangedDisposition(t *testing.T) {
 			MessageFormat: &zero,
 		}, payload)
 	}
+	pc.queueFrame(frames.TypeAMQP, 0, &frames.Flow{
+		IncomingWindow: 5000,
+		OutgoingWindow: 5000,
+		Echo:           true,
+	}, nil)
 	pc.flush()
-	// Give the server frame loop a brief moment to enqueue deliveries 1..5 into
-	// r.deliveries before unblocking delivery 0.
-	time.Sleep(30 * time.Millisecond)
+	if f := pc.readFrame(); f.Body == nil {
+		t.Fatal("expected Echo Flow")
+	} else if _, ok := f.Body.(*frames.Flow); !ok {
+		t.Fatalf("expected Echo Flow barrier, got %T", f.Body)
+	}
 	close(gate)
 
 	var disps []*frames.Disposition

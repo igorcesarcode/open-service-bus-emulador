@@ -18,7 +18,8 @@ configurable.
 
 - **One binary, no dependencies.** Pure Go (`CGO_ENABLED=0`), SQLite
   persistence (or in-memory), nothing else to install.
-- **Windows, Linux and macOS** (amd64 and arm64). Container image: coming soon.
+- **Windows, Linux and macOS** (amd64 and arm64), plus a multi-arch container
+  image at [`ghcr.io/igorcesarcode/open-service-bus-emulador`](#docker).
 - **Compatible with the official SDKs** for Go, JavaScript/TypeScript and .NET
   (queues, topics, subscriptions, rules, sessions, dead-lettering, scheduled
   messages, deferral, transactions, batch delete, duplicate detection,

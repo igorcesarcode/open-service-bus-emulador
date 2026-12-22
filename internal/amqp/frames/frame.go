@@ -34,9 +34,10 @@ type Frame struct {
 	Channel uint16
 	Body    Body
 
-	// pooled holds a temporary read buffer for multi-frame Transfer frames
-	// whose payload is copied into an assembly buffer rather than retained.
-	pooled *pooledBuf
+	// pooled holds a temporary read buffer for Transfer frames whose payload
+	// comes from transferBufPools. Callers either release it via Release() or
+	// transfer ownership to a higher layer via TakePooled().
+	pooled *PooledBuf
 }
 
 // Release returns any pooled read buffer held by f to the pool. It is safe
@@ -48,35 +49,66 @@ func (f *Frame) Release() {
 	}
 }
 
-type pooledBuf struct {
+// TakePooled detaches and returns the pooled buffer backing f's payload,
+// transferring release responsibility to the caller. Subsequent calls to
+// f.Release become no-ops.
+func (f *Frame) TakePooled() *PooledBuf {
+	pb := f.pooled
+	f.pooled = nil
+	return pb
+}
+
+// PooledBuf is an opaque handle to a buffer checked out of the transfer buffer
+// pool. Call Release once no slice aliases the backing buffer.
+type PooledBuf struct {
 	b     []byte
 	class int
 }
 
+// Release returns pb to the transfer buffer pool. It is safe to call on nil.
+func (pb *PooledBuf) Release() {
+	putTransferBuf(pb)
+}
+
 var transferBufClasses = [...]int{
+	2 << 10,
 	4 << 10,
+	8 << 10,
 	16 << 10,
+	32 << 10,
 	64 << 10,
+	128 << 10,
 	256 << 10,
+	512 << 10,
+	1 << 20,
+	2 << 20,
 }
 
 var transferBufPools [len(transferBufClasses)]sync.Pool
 
-func getTransferBuf(n int) ([]byte, *pooledBuf) {
+// GetBuffer returns a zero-length byte slice with capacity at least minCap
+// backed by a pooled buffer, or a freshly allocated slice with a nil handle
+// when minCap exceeds the largest pool class.
+func GetBuffer(minCap int) ([]byte, *PooledBuf) {
 	for i, sz := range transferBufClasses {
-		if n <= sz {
+		if minCap <= sz {
 			if v := transferBufPools[i].Get(); v != nil {
-				pb := v.(*pooledBuf)
-				return pb.b[:n], pb
+				pb := v.(*PooledBuf)
+				return pb.b[:0:sz], pb
 			}
-			pb := &pooledBuf{b: make([]byte, sz), class: i}
-			return pb.b[:n], pb
+			pb := &PooledBuf{b: make([]byte, sz), class: i}
+			return pb.b[:0:sz], pb
 		}
 	}
-	return make([]byte, n), nil
+	return make([]byte, 0, minCap), nil
 }
 
-func putTransferBuf(pb *pooledBuf) {
+func getTransferBuf(n int) ([]byte, *PooledBuf) {
+	buf, pb := GetBuffer(n)
+	return buf[:n], pb
+}
+
+func putTransferBuf(pb *PooledBuf) {
 	if pb == nil || pb.class < 0 || pb.class >= len(transferBufPools) {
 		return
 	}
@@ -97,9 +129,15 @@ func ReadFrame(r io.Reader, maxSize uint32) (Frame, error) {
 // an exact buffer once so Transfer.Payload aliases it with zero copy.
 const controlScratchLimit = 256
 
+// maxTransferPerfScratch bounds the performative size decoded via *scratch so
+// a pathological Transfer performative never permanently inflates the per-conn
+// scratch buffer.
+const maxTransferPerfScratch = 4096
+
 // ReadFrameReuse reads one frame from r, reusing *scratch for small control
 // frames when scratch is non-nil. Decoded Transfer.Payload slices never alias
-// *scratch, so callers may retain them across subsequent reads.
+// *scratch, so callers may retain them across subsequent reads (or transfer/
+// release pooled Transfer buffers via Frame.TakePooled / Frame.Release).
 func ReadFrameReuse(r io.Reader, maxSize uint32, scratch *[]byte) (Frame, error) {
 	var hdr [HeaderSize]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -128,110 +166,132 @@ func ReadFrameReuse(r io.Reader, maxSize uint32, scratch *[]byte) (Frame, error)
 	}
 
 	// Fast path for AMQP Transfer frames larger than controlScratchLimit:
-	// peek the 5-byte prefix to decode small list8 Transfer performatives in
-	// scratch. Multi-frame transfers read into a pooled buffer (released once
-	// copied into the link assembly buffer), and single-frame transfers pack
-	// DeliveryTag + Payload into a single exact-sized allocation.
-	if scratch != nil && n > controlScratchLimit && f.Type == TypeAMQP && ext == 0 && bodyLen >= 6 {
-		var pfx [5]byte
-		if _, err := io.ReadFull(r, pfx[:]); err != nil {
+	// peek the performative prefix to decode list8 (0xc0) and list32 (0xd0)
+	// Transfer performatives in scratch, then read the payload directly into a
+	// pooled buffer (released via Frame.Release or transferred via
+	// Frame.TakePooled).
+	if scratch != nil && n > controlScratchLimit && f.Type == TypeAMQP && ext == 0 {
+		var pfx [8]byte
+		if _, err := io.ReadFull(r, pfx[:5]); err != nil {
 			return Frame{}, err
 		}
-		// 0x00 (described) 0x53 (smallulong) codeTransfer 0xc0 (list8) <size>
-		if pfx[0] == 0x00 && pfx[1] == 0x53 && pfx[2] == codeTransfer && pfx[3] == 0xc0 && pfx[4] >= 1 {
-			perfLen := 5 + int(pfx[4])
-			if perfLen <= bodyLen {
-				if cap(*scratch) < perfLen {
-					*scratch = make([]byte, max(controlScratchLimit, perfLen))
+		readLen := 5
+		perfLen := 0
+		// 0x00 (described) 0x53 (smallulong) codeTransfer (0x14)
+		if pfx[0] == 0x00 && pfx[1] == 0x53 && pfx[2] == codeTransfer {
+			switch pfx[3] {
+			case 0xc0: // list8: <uint8 size>
+				if pfx[4] >= 1 {
+					perfLen = 5 + int(pfx[4])
 				}
-				perf := (*scratch)[:perfLen]
-				copy(perf[:5], pfx[:])
-				if _, err := io.ReadFull(r, perf[5:]); err != nil {
+			case 0xd0: // list32: <uint32 size>
+				if _, err := io.ReadFull(r, pfx[5:8]); err != nil {
 					return Frame{}, err
 				}
-				b, err := Decode(perf)
-				if err != nil {
-					return Frame{}, fmt.Errorf("amqp: decoding frame on channel %d: %w", f.Channel, err)
+				readLen = 8
+				listSize := binary.BigEndian.Uint32(pfx[4:8])
+				if listSize >= 4 && uint64(listSize) <= uint64(bodyLen-8) {
+					perfLen = 8 + int(listSize)
 				}
-				t, ok := b.(*Transfer)
-				if !ok {
-					return Frame{}, fmt.Errorf("amqp: decoding frame on channel %d: unexpected %T", f.Channel, b)
+			}
+		}
+		if perfLen > 0 && perfLen <= bodyLen && perfLen <= maxTransferPerfScratch {
+			if cap(*scratch) < perfLen {
+				*scratch = make([]byte, max(controlScratchLimit, perfLen))
+			}
+			perf := (*scratch)[:perfLen]
+			copy(perf[:readLen], pfx[:readLen])
+			if perfLen > readLen {
+				if _, err := io.ReadFull(r, perf[readLen:]); err != nil {
+					return Frame{}, err
 				}
-				payloadLen := bodyLen - perfLen
-				if t.More || t.DeliveryID == nil {
-					// Multi-frame transfer: handleTransfer always copies t.Payload.
-					if !detachDeliveryState(t.State) {
-						owned := make([]byte, perfLen)
-						copy(owned, perf)
-						b, err = Decode(owned)
-						if err != nil {
-							return Frame{}, fmt.Errorf("amqp: decoding frame on channel %d: %w", f.Channel, err)
-						}
-						t = b.(*Transfer)
-					} else {
-						t.DeliveryTag = cloneBytes(t.DeliveryTag)
+			}
+			b, err := Decode(perf)
+			if err != nil {
+				return Frame{}, fmt.Errorf("amqp: decoding frame on channel %d: %w", f.Channel, err)
+			}
+			t, ok := b.(*Transfer)
+			if !ok {
+				return Frame{}, fmt.Errorf("amqp: decoding frame on channel %d: unexpected %T", f.Channel, b)
+			}
+			payloadLen := bodyLen - perfLen
+			if t.More || t.DeliveryID == nil {
+				// Multi-frame transfer: handleTransfer copies t.Payload into an
+				// assembly buffer before defer f.Release() runs.
+				if !detachDeliveryState(t.State) {
+					owned := make([]byte, perfLen)
+					copy(owned, perf)
+					b, err = Decode(owned)
+					if err != nil {
+						return Frame{}, fmt.Errorf("amqp: decoding frame on channel %d: %w", f.Channel, err)
 					}
-					if payloadLen > 0 {
-						pbuf, pb := getTransferBuf(payloadLen)
-						if _, err := io.ReadFull(r, pbuf); err != nil {
-							putTransferBuf(pb)
-							return Frame{}, err
-						}
-						t.Payload = pbuf
-						f.pooled = pb
-					}
-					f.Body = t
-					return f, nil
-				}
-				// Single-frame transfer: Delivery.Payload takes ownership.
-				if t.State == nil {
-					tagLen := len(t.DeliveryTag)
-					total := tagLen + payloadLen
-					if total > 0 {
-						owned := make([]byte, total)
-						if tagLen > 0 {
-							copy(owned[:tagLen], t.DeliveryTag)
-							t.DeliveryTag = owned[:tagLen]
-						} else {
-							t.DeliveryTag = nil
-						}
-						if payloadLen > 0 {
-							if _, err := io.ReadFull(r, owned[tagLen:]); err != nil {
-								return Frame{}, err
-							}
-							t.Payload = owned[tagLen:]
-						}
-					} else {
-						t.DeliveryTag = nil
-					}
+					t = b.(*Transfer)
 				} else {
-					if !detachDeliveryState(t.State) {
-						owned := make([]byte, perfLen)
-						copy(owned, perf)
-						b, err = Decode(owned)
-						if err != nil {
-							return Frame{}, fmt.Errorf("amqp: decoding frame on channel %d: %w", f.Channel, err)
-						}
-						t = b.(*Transfer)
-					} else {
-						t.DeliveryTag = cloneBytes(t.DeliveryTag)
+					t.DeliveryTag = cloneBytes(t.DeliveryTag)
+				}
+				if payloadLen > 0 {
+					pbuf, pb := getTransferBuf(payloadLen)
+					if _, err := io.ReadFull(r, pbuf); err != nil {
+						putTransferBuf(pb)
+						return Frame{}, err
 					}
-					if payloadLen > 0 {
-						p := make([]byte, payloadLen)
-						if _, err := io.ReadFull(r, p); err != nil {
-							return Frame{}, err
-						}
-						t.Payload = p
-					}
+					t.Payload = pbuf[:payloadLen:payloadLen]
+					f.pooled = pb
 				}
 				f.Body = t
 				return f, nil
 			}
+			// Single-frame transfer: when t.State == nil, pack DeliveryTag and
+			// Payload into one pooled buffer (detached via Frame.TakePooled).
+			if t.State == nil {
+				tagLen := len(t.DeliveryTag)
+				total := tagLen + payloadLen
+				if total > 0 {
+					owned, pb := getTransferBuf(total)
+					if tagLen > 0 {
+						copy(owned[:tagLen], t.DeliveryTag)
+						t.DeliveryTag = owned[:tagLen:tagLen]
+					} else {
+						t.DeliveryTag = nil
+					}
+					if payloadLen > 0 {
+						if _, err := io.ReadFull(r, owned[tagLen:total]); err != nil {
+							putTransferBuf(pb)
+							return Frame{}, err
+						}
+						t.Payload = owned[tagLen:total:total]
+					}
+					f.pooled = pb
+				} else {
+					t.DeliveryTag = nil
+				}
+			} else {
+				if !detachDeliveryState(t.State) {
+					owned := make([]byte, perfLen)
+					copy(owned, perf)
+					b, err = Decode(owned)
+					if err != nil {
+						return Frame{}, fmt.Errorf("amqp: decoding frame on channel %d: %w", f.Channel, err)
+					}
+					t = b.(*Transfer)
+				} else {
+					t.DeliveryTag = cloneBytes(t.DeliveryTag)
+				}
+				if payloadLen > 0 {
+					p := make([]byte, payloadLen)
+					if _, err := io.ReadFull(r, p); err != nil {
+						return Frame{}, err
+					}
+					t.Payload = p
+				}
+			}
+			f.Body = t
+			return f, nil
 		}
-		// Non-Transfer or non-list8 large frame: read remaining bytes into exact buffer.
+		// Non-Transfer or non-fast-path large frame: read remaining bytes into exact buffer.
 		buf := make([]byte, n)
-		copy(buf[:5], pfx[:])
-		if _, err := io.ReadFull(r, buf[5:]); err != nil {
+		copy(buf[:readLen], pfx[:readLen])
+		if _, err := io.ReadFull(r, buf[readLen:]); err != nil {
 			return Frame{}, err
 		}
 		b, err := Decode(buf)

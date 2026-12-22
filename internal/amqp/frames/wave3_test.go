@@ -2,6 +2,7 @@ package frames
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"strings"
 	"testing"
@@ -349,13 +350,226 @@ func TestReadFrameReusePooledMultiFrameTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFrameReuse(f3) error: %v", err)
 	}
-	if f3.pooled != nil {
-		t.Error("expected single-frame Transfer f3 NOT to use pooled buffer")
+	if f3.pooled == nil {
+		t.Error("expected single-frame Transfer f3 (State==nil) to use pooled buffer")
 	}
 	t3 := f3.Body.(*Transfer)
 	if !bytes.Equal(t3.Payload, singlePay) || string(t3.DeliveryTag) != "tag-2" {
 		t.Fatalf("f3 mismatch: tag=%q len=%d", t3.DeliveryTag, len(t3.Payload))
 	}
+	if cap(t3.DeliveryTag) != len(t3.DeliveryTag) {
+		t.Errorf("cap(t3.DeliveryTag) = %d, want %d", cap(t3.DeliveryTag), len(t3.DeliveryTag))
+	}
+	pb3 := f3.TakePooled()
+	if pb3 == nil || f3.pooled != nil {
+		t.Fatal("TakePooled() did not detach pooled buffer from Frame")
+	}
+	f3.Release() // must be a no-op after TakePooled
+	pb3.Release()
+}
+
+// buildTransferFrameList32 encodes an AMQP Transfer frame whose performative
+// uses a list32 (0xd0) header, matching Azure/go-amqp, Azure.Amqp (.NET),
+// rhea (JS), and Python SDKs.
+func buildTransferFrameList32(t *testing.T, tr *Transfer, payload []byte) []byte {
+	t.Helper()
+	// Marshal normally (list8) then re-wrap the list elements as list32 (0xd0).
+	perf8, err := EncodeBody(nil, tr)
+	if err != nil {
+		t.Fatalf("EncodeBody(Transfer): %v", err)
+	}
+	if len(perf8) < 6 || perf8[0] != 0x00 || perf8[1] != 0x53 || perf8[2] != codeTransfer || perf8[3] != 0xc0 {
+		t.Fatalf("unexpected list8 transfer prefix: % x", perf8[:min(8, len(perf8))])
+	}
+	count := uint32(perf8[5])
+	elems := perf8[6:]
+	listSize := uint32(4 + len(elems))
+
+	perf32 := make([]byte, 0, 8+int(listSize))
+	perf32 = append(perf32, 0x00, 0x53, codeTransfer, 0xd0)
+	perf32 = binary.BigEndian.AppendUint32(perf32, listSize)
+	perf32 = binary.BigEndian.AppendUint32(perf32, count)
+	perf32 = append(perf32, elems...)
+
+	var buf bytes.Buffer
+	if err := WriteEncodedFrame(&buf, TypeAMQP, 0, perf32, payload); err != nil {
+		t.Fatalf("WriteEncodedFrame(list32): %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestReadFrameReuseList8AndList32Pooled(t *testing.T) {
+	id1, id2, id3 := uint32(10), uint32(11), uint32(12)
+	fmt0 := uint32(0)
+
+	cases := []struct {
+		name   string
+		encode func(t *testing.T, tr *Transfer, payload []byte) []byte
+	}{
+		{
+			name: "list8_0xc0",
+			encode: func(t *testing.T, tr *Transfer, payload []byte) []byte {
+				var buf bytes.Buffer
+				if _, err := WriteFrame(&buf, nil, TypeAMQP, 0, tr, payload); err != nil {
+					t.Fatal(err)
+				}
+				return buf.Bytes()
+			},
+		},
+		{
+			name:   "list32_0xd0",
+			encode: buildTransferFrameList32,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			singlePay := bytes.Repeat([]byte("A"), 1024)
+			part1 := bytes.Repeat([]byte("B"), 1024)
+			part2 := bytes.Repeat([]byte("C"), 1024)
+			txnPay := bytes.Repeat([]byte("T"), 1024)
+			nextPay := bytes.Repeat([]byte("Z"), 1024)
+
+			var wire bytes.Buffer
+			// 1. Single-frame non-txn Transfer (> controlScratchLimit).
+			wire.Write(tc.encode(t, &Transfer{
+				Handle: 0, DeliveryID: &id1, DeliveryTag: []byte("tag-single"), MessageFormat: &fmt0,
+			}, singlePay))
+			// 2. Multi-frame Transfer (first + continuation).
+			wire.Write(tc.encode(t, &Transfer{
+				Handle: 0, DeliveryID: &id2, DeliveryTag: []byte("tag-multi"), MessageFormat: &fmt0, More: true,
+			}, part1))
+			wire.Write(tc.encode(t, &Transfer{
+				Handle: 0, More: false,
+			}, part2))
+			// 3. Single-frame transactional Transfer (State != nil -> unpooled).
+			wire.Write(tc.encode(t, &Transfer{
+				Handle: 0, DeliveryID: &id3, DeliveryTag: []byte("tag-txn"), MessageFormat: &fmt0,
+				State: &TransactionalState{TxnID: []byte("tx-1")},
+			}, txnPay))
+			// 4. Subsequent single-frame Transfer read after releasing #1/#2 to verify no aliasing.
+			id4 := uint32(13)
+			wire.Write(tc.encode(t, &Transfer{
+				Handle: 0, DeliveryID: &id4, DeliveryTag: []byte("tag-next"), MessageFormat: &fmt0,
+			}, nextPay))
+
+			var rScratch []byte
+
+			// Frame 1: single-frame pooled, detached via TakePooled -> retained copy unaffected by subsequent reads.
+			f1, err := ReadFrameReuse(&wire, 1<<20, &rScratch)
+			if err != nil {
+				t.Fatalf("ReadFrameReuse(single): %v", err)
+			}
+			if f1.pooled == nil {
+				t.Fatalf("%s single-frame Transfer missed pooled path", tc.name)
+			}
+			tr1 := f1.Body.(*Transfer)
+			if !bytes.Equal(tr1.Payload, singlePay) || string(tr1.DeliveryTag) != "tag-single" {
+				t.Fatalf("single mismatch: tag=%q len=%d", tr1.DeliveryTag, len(tr1.Payload))
+			}
+			if cap(tr1.DeliveryTag) != len(tr1.DeliveryTag) {
+				t.Errorf("single cap(DeliveryTag)=%d, want %d (3-index slice)", cap(tr1.DeliveryTag), len(tr1.DeliveryTag))
+			}
+			if cap(tr1.Payload) != len(tr1.Payload) {
+				t.Errorf("single cap(Payload)=%d, want %d (3-index slice)", cap(tr1.Payload), len(tr1.Payload))
+			}
+			// Detach f1 from Frame so f1.Release() does NOT recycle it; we keep tr1 live!
+			pb1 := f1.TakePooled()
+			f1.Release()
+
+			// Frame 2a & 2b: multi-frame pooled, copied and released immediately.
+			f2a, err := ReadFrameReuse(&wire, 1<<20, &rScratch)
+			if err != nil {
+				t.Fatalf("ReadFrameReuse(multi-1): %v", err)
+			}
+			if f2a.pooled == nil {
+				t.Fatalf("%s multi-frame part 1 missed pooled path", tc.name)
+			}
+			tr2a := f2a.Body.(*Transfer)
+			if !bytes.Equal(tr2a.Payload, part1) || string(tr2a.DeliveryTag) != "tag-multi" || !tr2a.More {
+				t.Fatalf("multi-1 mismatch: tag=%q more=%v len=%d", tr2a.DeliveryTag, tr2a.More, len(tr2a.Payload))
+			}
+			assembled := append([]byte(nil), tr2a.Payload...)
+			f2a.Release()
+
+			f2b, err := ReadFrameReuse(&wire, 1<<20, &rScratch)
+			if err != nil {
+				t.Fatalf("ReadFrameReuse(multi-2): %v", err)
+			}
+			if f2b.pooled == nil {
+				t.Fatalf("%s multi-frame part 2 missed pooled path", tc.name)
+			}
+			tr2b := f2b.Body.(*Transfer)
+			if !bytes.Equal(tr2b.Payload, part2) || tr2b.More || tr2b.DeliveryID != nil {
+				t.Fatalf("multi-2 mismatch: more=%v id=%v len=%d", tr2b.More, tr2b.DeliveryID, len(tr2b.Payload))
+			}
+			assembled = append(assembled, tr2b.Payload...)
+			f2b.Release()
+
+			// Frame 3: transactional single-frame Transfer stays unpooled.
+			f3, err := ReadFrameReuse(&wire, 1<<20, &rScratch)
+			if err != nil {
+				t.Fatalf("ReadFrameReuse(txn): %v", err)
+			}
+			if f3.pooled != nil {
+				t.Errorf("%s transactional single-frame Transfer unexpectedly pooled", tc.name)
+			}
+			tr3 := f3.Body.(*Transfer)
+			if !bytes.Equal(tr3.Payload, txnPay) || string(tr3.DeliveryTag) != "tag-txn" {
+				t.Fatalf("txn mismatch: tag=%q len=%d", tr3.DeliveryTag, len(tr3.Payload))
+			}
+			if ts, ok := tr3.State.(*TransactionalState); !ok || string(ts.TxnID) != "tx-1" {
+				t.Fatalf("txn state mismatch: %#v", tr3.State)
+			}
+
+			// Frame 4: read into pool after releasing f2a/f2b.
+			f4, err := ReadFrameReuse(&wire, 1<<20, &rScratch)
+			if err != nil {
+				t.Fatalf("ReadFrameReuse(next): %v", err)
+			}
+			if f4.pooled == nil {
+				t.Fatalf("%s next single-frame Transfer missed pooled path", tc.name)
+			}
+			tr4 := f4.Body.(*Transfer)
+			if !bytes.Equal(tr4.Payload, nextPay) || string(tr4.DeliveryTag) != "tag-next" {
+				t.Fatalf("next mismatch: tag=%q len=%d", tr4.DeliveryTag, len(tr4.Payload))
+			}
+
+			// Clobber rScratch and verify neither tr1 (detached), assembled, tr3, nor tr4 was corrupted!
+			for i := range rScratch {
+				rScratch[i] = 0xfe
+			}
+			if !bytes.Equal(tr1.Payload, singlePay) || string(tr1.DeliveryTag) != "tag-single" {
+				t.Errorf("tr1 aliased after subsequent reads/release")
+			}
+			if !bytes.Equal(assembled[:1024], part1) || !bytes.Equal(assembled[1024:], part2) {
+				t.Errorf("assembled multi-frame payload corrupted")
+			}
+			if !bytes.Equal(tr3.Payload, txnPay) || string(tr3.State.(*TransactionalState).TxnID) != "tx-1" {
+				t.Errorf("tr3 transactional frame aliased scratch or pool")
+			}
+			if !bytes.Equal(tr4.Payload, nextPay) || string(tr4.DeliveryTag) != "tag-next" {
+				t.Errorf("tr4 corrupted after clobbering scratch")
+			}
+			f4.Release()
+			pb1.Release()
+		})
+	}
+
+	// Verify malformed list32 Transfer (listSize < 4) falls back cleanly and returns decode error.
+	t.Run("malformed_list32_fallback", func(t *testing.T) {
+		body := make([]byte, 300)
+		body[0], body[1], body[2], body[3] = 0x00, 0x53, codeTransfer, 0xd0
+		binary.BigEndian.PutUint32(body[4:8], 2) // invalid list32 size < 4
+		var wire bytes.Buffer
+		if err := WriteEncodedFrame(&wire, TypeAMQP, 0, body, nil); err != nil {
+			t.Fatal(err)
+		}
+		var rScratch []byte
+		if _, err := ReadFrameReuse(&wire, 1<<20, &rScratch); err == nil {
+			t.Fatal("expected decode error for malformed list32 size < 4")
+		}
+	})
 }
 
 func BenchmarkRewriteHeaderAnnotationsSplit(b *testing.B) {

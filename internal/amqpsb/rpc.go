@@ -23,6 +23,9 @@ type rpcNode struct {
 
 // HandleMessage implements amqp.MessageHandler.
 func (n *rpcNode) HandleMessage(ctx context.Context, d *amqp.Delivery) frames.DeliveryState {
+	// RPC requests ($cbs, $management) may enlist transactional scheduled
+	// messages or rule parameters that outlive HandleMessage.
+	d.DetachPayload()
 	req, err := d.Message()
 	if err != nil {
 		return &frames.Rejected{Error: amqp.NewError(amqp.CondDecodeError, err.Error())}
