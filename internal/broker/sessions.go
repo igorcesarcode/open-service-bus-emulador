@@ -44,8 +44,11 @@ func requireSessions(addr Address) (*Entity, error) {
 // yet can be locked; messages sent to it later are delivered to the lock
 // holder.
 func (b *Broker) AcceptSession(ctx context.Context, addr Address, sessionID string) (_ *SessionLock, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.accept_session", telemetry.Entity(addr.String()))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.accept_session", telemetry.Entity(addr.String()))
+		defer done(&err)
+	}
 	return b.acceptSession(ctx, addr, sessionID)
 }
 
@@ -53,8 +56,11 @@ func (b *Broker) AcceptSession(ctx context.Context, addr Address, sessionID stri
 // whose session is not locked. It fails with ErrNoSessionAvailable without
 // waiting; use Changed to wait.
 func (b *Broker) AcceptNextSession(ctx context.Context, addr Address) (_ *SessionLock, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.accept_next_session", telemetry.Entity(addr.String()))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.accept_next_session", telemetry.Entity(addr.String()))
+		defer done(&err)
+	}
 	return b.acceptSession(ctx, addr, "")
 }
 
@@ -70,12 +76,17 @@ func (b *Broker) acceptSession(ctx context.Context, addr Address, sessionID stri
 	if err := checkStatus(e, false); err != nil {
 		return nil, err
 	}
-	var lock *SessionLock
+	var (
+		lock       *SessionLock
+		changed    []int64
+		minTimerAt int64
+		nowMs      int64
+	)
 	err := b.store.Write(ctx, func(tx *store.Tx) error {
-		now := b.nowMillis()
+		nowMs = b.nowMillis()
 		id := sessionID
 		if id == "" {
-			next, ok, err := tx.NextAvailableSession(e.id, int(addr.Subqueue), now)
+			next, ok, err := tx.NextAvailableSession(e.id, int(addr.Subqueue), nowMs)
 			if err != nil {
 				return err
 			}
@@ -86,23 +97,26 @@ func (b *Broker) acceptSession(ctx context.Context, addr Address, sessionID stri
 		}
 		row, err := tx.Session(e.id, id)
 		if errors.Is(err, store.ErrNotFound) {
-			row = &store.Session{EntityID: e.id, SessionID: id, UpdatedAt: now}
+			row = &store.Session{EntityID: e.id, SessionID: id, UpdatedAt: nowMs}
 		} else if err != nil {
 			return err
 		}
-		if row.LockToken != nil && row.LockedUntil > now {
+		if row.LockToken != nil && row.LockedUntil > nowMs {
 			return fmt.Errorf("%w: session %q on %s is locked by another receiver", ErrSessionCannotBeLocked, id, addr)
 		}
 		// Messages still locked through a lapsed session lock become
-		// available to the new holder.
+		// available to the new holder (or are dead-lettered if already at MaxDeliveryCount).
 		if row.LockToken != nil {
 			if err := tx.UnlockSessionMessages(e.id, id); err != nil {
+				return err
+			}
+			if err := b.deadLetterSessionMaxDelivery(tx, e, id, nowMs, &changed, &minTimerAt); err != nil {
 				return err
 			}
 		}
 		token := newLockToken()
 		row.LockToken = token[:]
-		row.LockedUntil = now + e.Properties.LockDuration.Milliseconds()
+		row.LockedUntil = nowMs + e.Properties.LockDuration.Milliseconds()
 		if err := tx.PutSession(row); err != nil {
 			return err
 		}
@@ -112,12 +126,17 @@ func (b *Broker) acceptSession(ctx context.Context, addr Address, sessionID stri
 			Token:       token,
 			LockedUntil: time.UnixMilli(row.LockedUntil).UTC(),
 		}
-		return touchTx(tx, e, now)
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	b.wakeTimers()
+	b.touch(e, nowMs)
+	b.notify(changed...)
+	recordMinTimer(&minTimerAt, lock.LockedUntil.UnixMilli())
+	if minTimerAt > 0 {
+		b.wakeIfBefore(minTimerAt)
+	}
 	return lock, nil
 }
 
@@ -143,52 +162,71 @@ func (b *Broker) lockedSession(tx *store.Tx, addr Address, sessionID string, now
 
 // ReceiveSession is like Receive for the session held by lock.
 func (b *Broker) ReceiveSession(ctx context.Context, lock *SessionLock, max int, mode ReceiveMode) (_ []*Delivery, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.receive_session")
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.receive_session")
+		defer done(&err)
+	}
 	return b.receive(ctx, lock.Address, max, mode, lock)
 }
 
 // RenewSessionLock extends a session lock, and the locks of the messages
 // received through it, by the entity's lock duration.
 func (b *Broker) RenewSessionLock(ctx context.Context, addr Address, sessionID string) (_ time.Time, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.renew_session_lock", telemetry.Entity(addr.String()))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.renew_session_lock", telemetry.Entity(addr.String()))
+		defer done(&err)
+	}
 	e := b.current(addr.Entity)
 	if e == nil {
 		return time.Time{}, fmt.Errorf("%w: %s", ErrEntityNotFound, addr)
 	}
 	addr.Entity = e
-	var until int64
+	var (
+		until int64
+		nowMs int64
+	)
 	err = b.store.Write(ctx, func(tx *store.Tx) error {
-		now := b.nowMillis()
-		row, err := b.lockedSession(tx, addr, sessionID, now)
+		nowMs = b.nowMillis()
+		row, err := b.lockedSession(tx, addr, sessionID, nowMs)
 		if err != nil {
 			return err
 		}
-		until = now + e.Properties.LockDuration.Milliseconds()
+		until = nowMs + e.Properties.LockDuration.Milliseconds()
 		row.LockedUntil = until
 		if err := tx.PutSession(row); err != nil {
 			return err
 		}
-		return tx.SetSessionMessageLocks(e.id, sessionID, until, now)
+		return tx.SetSessionMessageLocks(e.id, sessionID, until, nowMs)
 	})
 	if err != nil {
 		return time.Time{}, err
 	}
-	b.wakeTimers()
+	b.touch(e, nowMs)
+	// Renewal only pushes expiry later, so the timer loop needs no wakeup.
 	return time.UnixMilli(until).UTC(), nil
 }
 
 // ReleaseSession gives up a session lock. Messages received through it and
-// not settled become available again; their delivery attempt is counted.
+// not settled become available again (or are dead-lettered if they already
+// reached MaxDeliveryCount); their delivery attempt is counted.
 func (b *Broker) ReleaseSession(ctx context.Context, lock *SessionLock) (err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.release_session")
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.release_session")
+		defer done(&err)
+	}
 	e := b.current(lock.Address.Entity)
 	if e == nil {
 		return nil
 	}
+	var (
+		changed    []int64
+		minTimerAt int64
+	)
 	err = b.store.Write(ctx, func(tx *store.Tx) error {
+		now := b.nowMillis()
 		row, err := tx.Session(e.id, lock.SessionID)
 		if errors.Is(err, store.ErrNotFound) || err == nil && !bytes.Equal(row.LockToken, lock.Token[:]) {
 			return nil // already lost to another receiver
@@ -201,19 +239,29 @@ func (b *Broker) ReleaseSession(ctx context.Context, lock *SessionLock) (err err
 		if err := tx.PutSession(row); err != nil {
 			return err
 		}
-		return tx.UnlockSessionMessages(e.id, lock.SessionID)
+		if err := tx.UnlockSessionMessages(e.id, lock.SessionID); err != nil {
+			return err
+		}
+		return b.deadLetterSessionMaxDelivery(tx, e, lock.SessionID, now, &changed, &minTimerAt)
 	})
 	if err != nil {
 		return err
 	}
-	b.notify(e.id)
+	changed = appendUniqueID(changed, e.id)
+	b.notify(changed...)
+	if minTimerAt > 0 {
+		b.wakeIfBefore(minTimerAt)
+	}
 	return nil
 }
 
 // SessionState returns the state stored for a locked session, or nil.
 func (b *Broker) SessionState(ctx context.Context, addr Address, sessionID string) (_ []byte, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.session_state", telemetry.Entity(addr.String()))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.session_state", telemetry.Entity(addr.String()))
+		defer done(&err)
+	}
 	e := b.current(addr.Entity)
 	if e == nil {
 		return nil, fmt.Errorf("%w: %s", ErrEntityNotFound, addr)
@@ -233,8 +281,11 @@ func (b *Broker) SessionState(ctx context.Context, addr Address, sessionID strin
 
 // SetSessionState stores state for a locked session; nil clears it.
 func (b *Broker) SetSessionState(ctx context.Context, addr Address, sessionID string, state []byte) (err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.set_session_state", telemetry.Entity(addr.String()))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.set_session_state", telemetry.Entity(addr.String()))
+		defer done(&err)
+	}
 	e := b.current(addr.Entity)
 	if e == nil {
 		return fmt.Errorf("%w: %s", ErrEntityNotFound, addr)
@@ -256,8 +307,11 @@ func (b *Broker) SetSessionState(ctx context.Context, addr Address, sessionID st
 // sessions that have messages or state; otherwise sessions whose state
 // changed after updatedAfter.
 func (b *Broker) ListSessions(ctx context.Context, addr Address, updatedAfter time.Time, skip, top int) (_ []string, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.list_sessions", telemetry.Entity(addr.String()))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.list_sessions", telemetry.Entity(addr.String()))
+		defer done(&err)
+	}
 	e := b.current(addr.Entity)
 	if e == nil {
 		return nil, fmt.Errorf("%w: %s", ErrEntityNotFound, addr)

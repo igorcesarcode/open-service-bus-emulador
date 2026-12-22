@@ -55,10 +55,35 @@ type Entity struct {
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
 	AccessedAt time.Time
+
+	// state is shared across all clones/versions of the same entity id.
+	state *entityState
 }
 
 // ID returns the store identifier of the entity.
 func (e *Entity) ID() int64 { return e.id }
+
+// isPartitioned reports whether e (or its parent topic) has partitioning enabled.
+func (e *Entity) isPartitioned() bool {
+	if e == nil {
+		return false
+	}
+	if e.Properties.EnablePartitioning {
+		return true
+	}
+	return e.Topic != nil && e.Topic.Properties.EnablePartitioning
+}
+
+// accessedAt returns the latest known activity time of e.
+func (e *Entity) accessedAt() time.Time {
+	stored := e.AccessedAt.UnixMilli()
+	if e.state != nil {
+		if latest := e.state.latest(stored); latest > stored {
+			return time.UnixMilli(latest).UTC()
+		}
+	}
+	return e.AccessedAt
+}
 
 // DisplayPath returns the path with the original casing of the names.
 func (e *Entity) DisplayPath() string {
@@ -70,6 +95,12 @@ func (e *Entity) DisplayPath() string {
 
 func (e *Entity) clone() *Entity {
 	c := *e
+	return &c
+}
+
+func (e *Entity) cloneWithActivity() *Entity {
+	c := *e
+	c.AccessedAt = e.accessedAt()
 	return &c
 }
 

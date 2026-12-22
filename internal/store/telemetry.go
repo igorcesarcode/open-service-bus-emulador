@@ -10,8 +10,8 @@ import (
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/telemetry"
 )
 
-// commitStats follows one group commit for telemetry. The span links to the
-// span of each write it carries, since many callers share one commit.
+// commitStats follows one commit (solo or grouped) for telemetry. The span
+// links to the span of each write it carries, since many callers share one commit.
 type commitStats struct {
 	ctx    context.Context
 	span   trace.Span
@@ -22,6 +22,26 @@ type commitStats struct {
 	// fn is the time spent in the write functions: the work done while
 	// holding the single writer, SQL statements included.
 	fn time.Duration
+}
+
+// startSoloCommit opens the telemetry span for an uncontended solo commit.
+func startSoloCommit(reqCtx context.Context) commitStats {
+	now := time.Now()
+	var links []trace.Link
+	if sc := trace.SpanContextFromContext(reqCtx); sc.IsValid() {
+		links = []trace.Link{{SpanContext: sc}}
+	}
+	ctx, span := telemetry.StartLinked(bgCtx, "store.commit", links)
+	return commitStats{ctx: ctx, span: span, start: now, size: 1}
+}
+
+// finishSolo ends the span and records metrics for a solo commit.
+func (c *commitStats) finishSolo(err error) {
+	failed := 0
+	if err != nil {
+		failed = 1
+	}
+	c.record(failed)
 }
 
 // startCommit opens the span of a group commit and records how long each
@@ -38,7 +58,7 @@ func startCommit(group []*writeReq, live []int) commitStats {
 			telemetry.Seconds(req.ctx, telemetry.StoreWriteWait, now.Sub(req.enq))
 		}
 	}
-	ctx, span := telemetry.StartLinked(context.Background(), "store.commit", links)
+	ctx, span := telemetry.StartLinked(bgCtx, "store.commit", links)
 	return commitStats{ctx: ctx, span: span, start: now, size: len(live)}
 }
 
@@ -50,6 +70,10 @@ func (c *commitStats) finish(results []error, live []int) {
 			failed++
 		}
 	}
+	c.record(failed)
+}
+
+func (c *commitStats) record(failed int) {
 	elapsed := time.Since(c.start)
 	c.span.SetAttributes(
 		attribute.Int("osb.store.requests", c.size),

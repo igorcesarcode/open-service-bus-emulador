@@ -9,6 +9,7 @@ import (
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/auth"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/filter"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/server"
 )
 
@@ -278,5 +279,117 @@ func TestLoadJSONReportsUnsupportedFeatures(t *testing.T) {
 	}
 	if len(c.Queues) != 1 {
 		t.Errorf("queues = %+v", c.Queues)
+	}
+}
+
+func TestLoadJSONRuleParametersAndAzureFields(t *testing.T) {
+	data := `{
+	  "UserConfig": {
+	    "Namespaces": [{
+	      "Name": "ns",
+	      "Queues": [{
+	        "Name": "q",
+	        "Properties": {
+	          "IsExpress": true,
+	          "IsAnonymousAccessible": false
+	        }
+	      }],
+	      "Topics": [{
+	        "Name": "events",
+	        "Properties": {
+	          "EnableSubscriptionPartitioning": false,
+	          "FilteringMessagesBeforePublishing": false
+	        },
+	        "Subscriptions": [{
+	          "Name": "sub",
+	          "Rules": [
+	            {
+	              "Name": "param-rule",
+	              "Properties": {
+	                "FilterType": "SqlFilter",
+	                "SqlFilter": {
+	                  "SqlExpression": "qty >= @min AND price < @max AND region = @region",
+	                  "CompatibilityLevel": 20,
+	                  "RequiresPreprocessing": false,
+	                  "Parameters": {"@min": 10, "@max": 99.5, "@region": "eu", "@active": true, "@opt": null}
+	                },
+	                "Action": {
+	                  "SqlExpression": "SET tier = @tier; SET mult = @m",
+	                  "CompatibilityLevel": 20,
+	                  "RequiresPreprocessing": false,
+	                  "Parameters": {"@tier": "gold", "@m": 2}
+	                }
+	              }
+	            },
+	            {
+	              "Name": "corr-rule",
+	              "Properties": {
+	                "FilterType": "CorrelationFilter",
+	                "CorrelationFilter": {
+	                  "Label": "order",
+	                  "RequiresPreprocessing": false,
+	                  "Properties": {"count": 7, "tag": "v1"}
+	                }
+	              }
+	            }
+	          ]
+	        }]
+	      }]
+	    }]
+	  }
+	}`
+	c, err := LoadJSON([]byte(data))
+	if err != nil {
+		t.Fatalf("LoadJSON() error: %v", err)
+	}
+	if !c.Queues[0].Properties.EnableExpress {
+		t.Errorf("IsExpress was not mapped to EnableExpress")
+	}
+	rules := c.Topics[0].Subscriptions[0].Rules
+	if len(rules) != 2 {
+		t.Fatalf("rules len = %d, want 2", len(rules))
+	}
+	wantFilterParams := filter.Values{"@min": int64(10), "@max": 99.5, "@region": "eu", "@active": true, "@opt": nil}
+	if diff := cmp.Diff(wantFilterParams, rules[0].Filter.Parameters); diff != "" {
+		t.Errorf("SQL filter parameters mismatch (-want +got):\n%s", diff)
+	}
+	wantActionParams := filter.Values{"@tier": "gold", "@m": int64(2)}
+	if diff := cmp.Diff(wantActionParams, rules[0].ActionParameters); diff != "" {
+		t.Errorf("SQL action parameters mismatch (-want +got):\n%s", diff)
+	}
+	wantCorrProps := filter.Values{"count": int64(7), "tag": "v1"}
+	if diff := cmp.Diff(wantCorrProps, rules[1].Filter.Correlation.Properties); diff != "" {
+		t.Errorf("Correlation properties mismatch (-want +got):\n%s", diff)
+	}
+
+	// Export and reload round-trip preserves SQL filter & action parameters.
+	marshaled, err := Marshal(c)
+	if err != nil {
+		t.Fatalf("Marshal() error: %v", err)
+	}
+	reloaded, err := LoadJSON(marshaled)
+	if err != nil {
+		t.Fatalf("LoadJSON(Marshal()) error: %v\n%s", err, marshaled)
+	}
+	gotRules := reloaded.Topics[0].Subscriptions[0].Rules
+	if diff := cmp.Diff(wantFilterParams, gotRules[0].Filter.Parameters); diff != "" {
+		t.Errorf("round-trip filter parameters (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantActionParams, gotRules[0].ActionParameters); diff != "" {
+		t.Errorf("round-trip action parameters (-want +got):\n%s", diff)
+	}
+}
+
+func TestLoadJSONRejectsNestedObjectsAndArraysInRuleParameters(t *testing.T) {
+	for name, paramJSON := range map[string]string{
+		"nested_object": `{"a": {"nested": 1}}`,
+		"nested_array":  `{"a": [1, 2, 3]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := `{"UserConfig":{"Namespaces":[{"Name":"ns","Topics":[{"Name":"t","Subscriptions":[{"Name":"s","Rules":[{"Name":"r","Properties":{"FilterType":"Sql","SqlFilter":{"SqlExpression":"x = @a","Parameters":` + paramJSON + `}}}]}]}]}]}}`
+			if _, err := LoadJSON([]byte(doc)); err == nil {
+				t.Fatalf("LoadJSON(%s) succeeded, want unsupported value type error", name)
+			}
+		})
 	}
 }

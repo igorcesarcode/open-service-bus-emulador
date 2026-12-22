@@ -7,11 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.opentelemetry.io/otel/attribute"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/encoding"
@@ -26,6 +27,9 @@ const (
 	cbsAddress       = "$cbs"
 	managementSuffix = "/$management"
 )
+
+// acceptedState is an immutable shared *frames.Accepted outcome.
+var acceptedState = &frames.Accepted{}
 
 // Service Bus specific error conditions.
 const (
@@ -70,17 +74,38 @@ func (h *Handler) logger() *slog.Logger {
 	return h.Logger
 }
 
+// senderHandler implements amqp.BatchMessageHandler for client sender links so
+// ReceiverLink drains ready deliveries in batches through Broker.SendMany.
+type senderHandler struct {
+	h    *Handler
+	addr string
+	via  string
+}
+
+var _ amqp.BatchMessageHandler = (*senderHandler)(nil)
+
+func (s *senderHandler) HandleMessage(ctx context.Context, d *amqp.Delivery) frames.DeliveryState {
+	return s.h.enqueue(ctx, s.addr, s.via, d)
+}
+
+func (s *senderHandler) HandleMessages(ctx context.Context, ds []*amqp.Delivery) []frames.DeliveryState {
+	return s.h.enqueueBatch(ctx, s.addr, s.via, ds)
+}
+
 // AttachReceiver implements amqp.Handler for links on which clients send.
 func (h *Handler) AttachReceiver(ctx context.Context, l *amqp.ReceiverLink) (_ amqp.MessageHandler, err error) {
-	ctx, done := telemetry.Operation(ctx, "amqp.attach", attribute.String("osb.link.role", "sender-to-broker"), telemetry.Entity(l.Address()))
-	defer func() { done(attachErr(err)) }()
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "amqp.attach", attribute.String("osb.link.role", "sender-to-broker"), telemetry.Entity(l.Address()))
+		defer func() { done(attachErr(err)) }()
+	}
 	if l.Coordinator() != nil {
 		return &coordinator{h: h}, nil
 	}
 	addr := l.Address()
 	switch {
 	case addr == cbsAddress:
-		return &rpcNode{name: cbsAddress, handle: func(ctx context.Context, req *frames.Message, _ *amqp.SenderLink) *frames.Message {
+		return &rpcNode{name: cbsAddress, handle: func(ctx context.Context, req *frames.Message, _ *amqp.SenderLink, _ []byte) *frames.Message {
 			return h.handleCBS(ctx, req)
 		}, log: h.logger()}, nil
 	case strings.HasSuffix(addr, managementSuffix):
@@ -127,22 +152,27 @@ func (h *Handler) AttachReceiver(ctx context.Context, l *amqp.ReceiverLink) (_ a
 			}
 		}
 	}
-	return amqp.MessageHandlerFunc(func(ctx context.Context, d *amqp.Delivery) frames.DeliveryState {
-		return h.enqueue(ctx, addr, via, d)
-	}), nil
+	return &senderHandler{h: h, addr: addr, via: via}, nil
 }
 
 // AttachSender implements amqp.Handler for links on which clients receive.
 func (h *Handler) AttachSender(ctx context.Context, l *amqp.SenderLink) (err error) {
-	ctx, done := telemetry.Operation(ctx, "amqp.attach", attribute.String("osb.link.role", "receiver-from-broker"), telemetry.Entity(l.Address()))
-	defer func() { done(attachErr(err)) }()
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "amqp.attach", attribute.String("osb.link.role", "receiver-from-broker"), telemetry.Entity(l.Address()))
+		defer func() { done(attachErr(err)) }()
+	}
 	addr := l.Address()
 	switch {
 	case addr == cbsAddress:
 		return nil
 	case strings.HasSuffix(addr, managementSuffix):
-		if _, err := h.Broker.Resolve(strings.TrimSuffix(addr, managementSuffix)); err != nil {
+		target, err := h.Broker.Resolve(strings.TrimSuffix(addr, managementSuffix))
+		if err != nil {
 			return amqpError(err)
+		}
+		if !h.authorizedAny(ctx, target.Entity.Path) {
+			return unauthorized(target.Entity.DisplayPath(), "Listen, Send or Manage")
 		}
 		return nil
 	}
@@ -178,10 +208,16 @@ func (h *Handler) AttachSender(ctx context.Context, l *amqp.SenderLink) (err err
 		return amqp.NewError(amqp.CondNotAllowed, fmt.Sprintf(
 			"It is not possible for an entity that requires sessions to create a non-sessionful message receiver. Entity: %s", target))
 	case sessionful:
+		if mode == broker.PeekLock {
+			r.startSettle()
+		}
 		// Locking a session may have to wait for one to become available,
 		// so the attach completes in the background.
 		go r.acceptSession(sessionID, acceptTimeout(remote))
 		return amqp.ErrAttachPending
+	}
+	if mode == broker.PeekLock {
+		r.startSettle()
 	}
 	go r.run(l.Context())
 	return nil
@@ -251,55 +287,153 @@ func acceptTimeout(a *frames.Attach) time.Duration {
 	return d - min(d/10, time.Second)
 }
 
-// enqueue is the transfer of a message (or a batch) from a client: it is
-// the span that the broker's send hangs from.
-func (h *Handler) enqueue(ctx context.Context, addr, via string, d *amqp.Delivery) (state frames.DeliveryState) {
-	if telemetry.Enabled() {
-		// A client that traces its sends puts the trace context in the
-		// message (Azure SDKs: Diagnostic-Id); continue that trace.
-		ctx = telemetry.ExtractTraceparent(ctx, diagnosticID(d))
-	}
-	ctx, done := telemetry.Operation(ctx, "amqp.transfer", telemetry.Entity(addr),
-		attribute.Int("osb.bytes", len(d.Payload)), attribute.Bool("osb.batch", d.Format == frames.MessageFormatBatch))
-	var terr error
-	defer func() {
-		if r, ok := state.(*frames.Rejected); ok && r.Error != nil {
-			terr = r.Error
-		}
-		done(&terr)
-	}()
-	payloads := [][]byte{d.Payload}
-	if d.Format == frames.MessageFormatBatch {
-		// Each data section of a batch holds one complete encoded message.
-		batch, err := frames.UnmarshalMessage(d.Payload)
+func decodeDelivery(d *amqp.Delivery, needTrace bool) ([]broker.IncomingMessage, string, error) {
+	if d.Format != frames.MessageFormatBatch {
+		im, traceID, err := incomingMessageWithTrace(d.Payload, needTrace)
 		if err != nil {
-			return &frames.Rejected{Error: amqp.NewError(amqp.CondDecodeError, err.Error())}
+			return nil, "", err
 		}
-		payloads = batch.Data
+		return []broker.IncomingMessage{im}, traceID, nil
 	}
-	msgs := make([]broker.IncomingMessage, 0, len(payloads))
-	for _, p := range payloads {
-		im, err := incomingMessage(p)
+	// Each data section of a batch holds one complete encoded message.
+	batch, err := frames.UnmarshalMessage(d.Payload)
+	if err != nil {
+		return nil, "", err
+	}
+	msgs := make([]broker.IncomingMessage, 0, len(batch.Data))
+	var traceID string
+	for _, p := range batch.Data {
+		im, tid, err := incomingMessageWithTrace(p, needTrace && traceID == "")
 		if err != nil {
-			return &frames.Rejected{Error: amqp.NewError(amqp.CondDecodeError, err.Error())}
+			return nil, "", err
+		}
+		if tid != "" && traceID == "" {
+			traceID = tid
 		}
 		msgs = append(msgs, im)
 	}
-	if state, ok := d.State.(*frames.TransactionalState); ok {
-		// The messages wait in the transaction until it commits.
+	return msgs, traceID, nil
+}
+
+// enqueue is the transfer of a single delivery (one message or an AMQP batch)
+// from a client.
+func (h *Handler) enqueue(ctx context.Context, addr, via string, d *amqp.Delivery) (state frames.DeliveryState) {
+	needTrace := telemetry.Enabled()
+	msgs, traceID, err := decodeDelivery(d, needTrace)
+	if needTrace {
+		if traceID != "" {
+			ctx = telemetry.ExtractTraceparent(ctx, traceID)
+		}
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "amqp.transfer", telemetry.Entity(addr),
+			attribute.Int("osb.bytes", len(d.Payload)), attribute.Bool("osb.batch", d.Format == frames.MessageFormatBatch))
+		var terr error
+		defer func() {
+			if r, ok := state.(*frames.Rejected); ok && r.Error != nil {
+				terr = r.Error
+			}
+			done(&terr)
+		}()
+	}
+	if err != nil {
+		return &frames.Rejected{Error: amqp.NewError(amqp.CondDecodeError, err.Error())}
+	}
+	if ts, ok := d.State.(*frames.TransactionalState); ok {
+		// The messages wait in the transaction until it commits, so detach the
+		// delivery buffer before ReceiverLink releases it on return.
+		d.DetachPayload()
 		target, err := h.Broker.Resolve(addr)
 		if err != nil {
 			return &frames.Rejected{Error: amqpError(err)}
 		}
-		return h.enlistSend(ctx, state, target.Entity, via, msgs)
-	}
-	if via != "" {
-		return &frames.Rejected{Error: amqp.NewError(amqp.CondNotAllowed, "a send-via link sends only inside a transaction")}
+		return h.enlistSend(ctx, ts, target.Entity, via, msgs)
 	}
 	if _, err := h.Broker.Send(ctx, addr, msgs); err != nil {
 		return &frames.Rejected{Error: amqpError(err)}
 	}
-	return &frames.Accepted{}
+	return acceptedState
+}
+
+// enqueueBatch processes a slice of deliveries in strict delivery order,
+// batching contiguous non-transactional deliveries through Broker.SendMany
+// while preserving per-delivery error isolation and atomic AMQP batch slots.
+func (h *Handler) enqueueBatch(ctx context.Context, addr, via string, ds []*amqp.Delivery) []frames.DeliveryState {
+	if len(ds) == 0 {
+		return nil
+	}
+	if len(ds) == 1 {
+		return []frames.DeliveryState{h.enqueue(ctx, addr, via, ds[0])}
+	}
+	out := make([]frames.DeliveryState, len(ds))
+	needTrace := telemetry.Enabled()
+
+	for i := 0; i < len(ds); {
+		if _, isTxn := ds[i].State.(*frames.TransactionalState); isTxn {
+			out[i] = h.enqueue(ctx, addr, via, ds[i])
+			i++
+			continue
+		}
+		start := i
+		for i < len(ds) {
+			if _, isTxn := ds[i].State.(*frames.TransactionalState); isTxn {
+				break
+			}
+			i++
+		}
+		if i-start == 1 {
+			out[start] = h.enqueue(ctx, addr, via, ds[start])
+			continue
+		}
+		h.enqueueNonTxnRun(ctx, addr, ds[start:i], out[start:i], needTrace)
+	}
+	return out
+}
+
+func (h *Handler) enqueueNonTxnRun(ctx context.Context, addr string, run []*amqp.Delivery, out []frames.DeliveryState, needTrace bool) {
+	batches := make([][]broker.IncomingMessage, 0, len(run))
+	slotIdx := make([]int, 0, len(run))
+	var (
+		traceID    string
+		totalBytes int
+	)
+	for j, d := range run {
+		totalBytes += len(d.Payload)
+		msgs, tid, err := decodeDelivery(d, needTrace && traceID == "")
+		if err != nil {
+			out[j] = &frames.Rejected{Error: amqp.NewError(amqp.CondDecodeError, err.Error())}
+			continue
+		}
+		if tid != "" && traceID == "" {
+			traceID = tid
+		}
+		batches = append(batches, msgs)
+		slotIdx = append(slotIdx, j)
+	}
+	if len(batches) == 0 {
+		return
+	}
+	var terr error
+	if needTrace {
+		if traceID != "" {
+			ctx = telemetry.ExtractTraceparent(ctx, traceID)
+		}
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "amqp.transfer", telemetry.Entity(addr),
+			attribute.Int("osb.bytes", totalBytes), attribute.Int("osb.count", len(batches)))
+		defer done(&terr)
+	}
+	results := h.Broker.SendMany(ctx, addr, batches)
+	for k, res := range results {
+		j := slotIdx[k]
+		if res.Err != nil {
+			if terr == nil {
+				terr = res.Err
+			}
+			out[j] = &frames.Rejected{Error: amqpError(res.Err)}
+		} else {
+			out[j] = acceptedState
+		}
+	}
 }
 
 // amqpError maps broker errors to AMQP error conditions.
@@ -324,9 +458,9 @@ func amqpError(err error) *frames.Error {
 		cond = condSessionLocked
 	case errors.Is(err, broker.ErrSessionLockLost):
 		cond = condSessionLost
-	case errors.Is(err, broker.ErrNoSessionAvailable):
+	case errors.Is(err, broker.ErrNoSessionAvailable), errors.Is(err, context.DeadlineExceeded):
 		cond = condTimeout
-	case errors.Is(err, broker.ErrSessionRequired), errors.Is(err, broker.ErrInvalidOperation):
+	case errors.Is(err, broker.ErrSessionRequired), errors.Is(err, broker.ErrInvalidOperation), errors.Is(err, broker.ErrReadOnly):
 		cond = amqp.CondNotAllowed
 	case errors.Is(err, broker.ErrQuotaExceeded):
 		cond = amqp.CondResourceLimitExceeded
@@ -334,46 +468,92 @@ func amqpError(err error) *frames.Error {
 		cond = amqp.CondMessageSizeExceeded
 	case errors.Is(err, store.ErrThrottled):
 		cond = condServerBusy
+	case errors.Is(err, errBadRequest):
+		cond = amqp.CondInvalidField
 	}
 	return amqp.NewError(cond, err.Error())
 }
 
 // Status codes used in request/response replies.
 const (
-	statusOK           int32 = 200
-	statusAccepted     int32 = 202
-	statusNoContent    int32 = 204
-	statusBadRequest   int32 = 400
-	statusUnauthorized int32 = 401
-	statusNotFound     int32 = 404
-	statusForbidden    int32 = 403
-	statusConflict     int32 = 409
-	statusTooLarge     int32 = 413
-	statusServerBusy   int32 = 503
-	statusGone         int32 = 410
-	statusInternal     int32 = 500
-	statusNotImpl      int32 = 501
+	statusOK             int32 = 200
+	statusAccepted       int32 = 202
+	statusNoContent      int32 = 204
+	statusBadRequest     int32 = 400
+	statusUnauthorized   int32 = 401
+	statusForbidden      int32 = 403
+	statusNotFound       int32 = 404
+	statusRequestTimeout int32 = 408
+	statusConflict       int32 = 409
+	statusGone           int32 = 410
+	statusTooLarge       int32 = 413
+	statusInternal       int32 = 500
+	statusNotImpl        int32 = 501
+	statusServerBusy     int32 = 503
 )
 
-// rpcStatus maps a broker error to a request/response status code.
-func rpcStatus(err error) int32 {
+// rpcError maps a broker, validation, or AMQP error to a $management status
+// code and Service Bus errorCondition symbol.
+func rpcError(err error) (int32, encoding.Symbol) {
+	var fe *frames.Error
+	if errors.As(err, &fe) {
+		return statusForCondition(fe.Condition), fe.Condition
+	}
 	switch {
-	case errors.Is(err, broker.ErrLockLost), errors.Is(err, broker.ErrSessionLockLost),
-		errors.Is(err, broker.ErrSessionCannotBeLocked):
-		return statusGone
-	case errors.Is(err, broker.ErrEntityNotFound), errors.Is(err, broker.ErrMessageNotFound),
-		errors.Is(err, broker.ErrRuleNotFound):
-		return statusNotFound
+	case errors.Is(err, broker.ErrLockLost):
+		return statusGone, condLockLost
+	case errors.Is(err, broker.ErrSessionLockLost):
+		return statusGone, condSessionLost
+	case errors.Is(err, broker.ErrSessionCannotBeLocked):
+		return statusGone, condSessionLocked
+	case errors.Is(err, broker.ErrMessageNotFound):
+		return statusNotFound, condMessageMissing
+	case errors.Is(err, broker.ErrEntityNotFound), errors.Is(err, broker.ErrRuleNotFound):
+		return statusNotFound, amqp.CondNotFound
 	case errors.Is(err, broker.ErrEntityExists):
-		return statusConflict
-	case errors.Is(err, broker.ErrQuotaExceeded), errors.Is(err, broker.ErrReadOnly):
-		return statusForbidden
+		return statusConflict, condEntityExists
+	case errors.Is(err, broker.ErrQuotaExceeded):
+		return statusForbidden, amqp.CondResourceLimitExceeded
+	case errors.Is(err, broker.ErrReadOnly):
+		return statusForbidden, amqp.CondNotAllowed
 	case errors.Is(err, broker.ErrMessageTooLarge):
-		return statusTooLarge
+		return statusTooLarge, amqp.CondMessageSizeExceeded
 	case errors.Is(err, store.ErrThrottled):
+		return statusServerBusy, condServerBusy
+	case errors.Is(err, broker.ErrEntityDisabled):
+		return statusBadRequest, condEntityDisabled
+	case errors.Is(err, broker.ErrInvalidOperation), errors.Is(err, broker.ErrSessionRequired):
+		return statusBadRequest, amqp.CondNotAllowed
+	case errors.Is(err, errBadRequest):
+		return statusBadRequest, amqp.CondInvalidField
+	case errors.Is(err, context.DeadlineExceeded):
+		return statusRequestTimeout, condTimeout
+	}
+	return statusInternal, amqp.CondInternalError
+}
+
+func statusForCondition(cond encoding.Symbol) int32 {
+	switch cond {
+	case condLockLost, condSessionLost, condSessionLocked:
+		return statusGone
+	case condMessageMissing, amqp.CondNotFound:
+		return statusNotFound
+	case condEntityExists:
+		return statusConflict
+	case amqp.CondUnauthorizedAccess:
+		return statusUnauthorized
+	case amqp.CondResourceLimitExceeded:
+		return statusForbidden
+	case amqp.CondMessageSizeExceeded:
+		return statusTooLarge
+	case condTimeout:
+		return statusRequestTimeout
+	case condServerBusy:
 		return statusServerBusy
-	case errors.Is(err, broker.ErrInvalidOperation), errors.Is(err, broker.ErrSessionRequired),
-		errors.Is(err, broker.ErrEntityDisabled), errors.Is(err, errBadRequest):
+	case amqp.CondNotImplemented:
+		return statusNotImpl
+	case condEntityDisabled, amqp.CondNotAllowed, amqp.CondInvalidField, amqp.CondDecodeError,
+		condTxnUnknownID, condTxnRollback, condTxnTimeout:
 		return statusBadRequest
 	}
 	return statusInternal
@@ -459,6 +639,20 @@ func managementReply(code int32, description string) *frames.Message {
 	}
 }
 
+// managementErrorReply is a $management error response including errorCondition
+// (encoded as an AMQP symbol to match Service Bus and the .NET SDK) alongside
+// statusCode and statusDescription.
+func managementErrorReply(code int32, cond encoding.Symbol, description string) *frames.Message {
+	props := encoding.Map{
+		{Key: "statusCode", Value: code},
+		{Key: "statusDescription", Value: description},
+	}
+	if cond != "" {
+		props = append(props, encoding.MapEntry{Key: "errorCondition", Value: cond})
+	}
+	return &frames.Message{ApplicationProperties: props}
+}
+
 // attachErr is the error to report for an attach: a pending attach, which
 // completes in the background, is not a failure.
 func attachErr(err error) *error {
@@ -476,27 +670,4 @@ func init() {
 		}
 		return ""
 	})
-}
-
-// diagnosticID returns the trace context a client put in the first message of
-// a transfer, or "".
-func diagnosticID(d *amqp.Delivery) string {
-	payload := d.Payload
-	if d.Format == frames.MessageFormatBatch {
-		batch, err := frames.UnmarshalMessage(payload)
-		if err != nil || len(batch.Data) == 0 {
-			return ""
-		}
-		payload = batch.Data[0]
-	}
-	m, err := frames.UnmarshalMessage(payload)
-	if err != nil || m.ApplicationProperties == nil {
-		return ""
-	}
-	for _, name := range []string{"Diagnostic-Id", "traceparent"} {
-		if v, ok := appProperty(m, name); ok {
-			return v
-		}
-	}
-	return ""
 }

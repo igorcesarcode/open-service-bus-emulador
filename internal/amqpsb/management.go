@@ -1,6 +1,7 @@
 package amqpsb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/encoding"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/frames"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/message"
 )
 
 // errBadRequest marks malformed management requests.
@@ -26,7 +28,7 @@ type management struct {
 }
 
 // managementOp handles one operation. It returns the response body (an
-// amqp-value) and status, or an error mapped by rpcStatus.
+// amqp-value) and status, or an error mapped by rpcError.
 type managementOp func(ctx context.Context, req *request) (value any, status int32, err error)
 
 // request is a decoded management request.
@@ -35,35 +37,61 @@ type request struct {
 	// session is the session of the receiver that owns the management
 	// link, or "" for links of non-session receivers.
 	session string
+	// txnID is the transaction identifier from Transfer.State,
+	// ApplicationProperties["txn-id"], or body["txn-id"], if present.
+	txnID []byte
 }
 
-func (m *management) handle(ctx context.Context, req *frames.Message, reply *amqp.SenderLink) *frames.Message {
+func (m *management) handle(ctx context.Context, req *frames.Message, reply *amqp.SenderLink, txnID []byte) *frames.Message {
 	op, _ := appProperty(req, "operation")
-	ops := map[string]managementOp{
-		"com.microsoft:renew-lock":                 m.renewLock,
-		"com.microsoft:update-disposition":         m.updateDisposition,
-		"com.microsoft:peek-message":               m.peek,
-		"com.microsoft:schedule-message":           m.schedule,
-		"com.microsoft:cancel-scheduled-message":   m.cancelScheduled,
-		"com.microsoft:receive-by-sequence-number": m.receiveBySequence,
-		"com.microsoft:renew-session-lock":         m.renewSessionLock,
-		"com.microsoft:get-session-state":          m.getSessionState,
-		"com.microsoft:set-session-state":          m.setSessionState,
-		"com.microsoft:get-message-sessions":       m.listSessions,
-		"com.microsoft:add-rule":                   m.addRule,
-		"com.microsoft:remove-rule":                m.removeRule,
-		"com.microsoft:enumerate-rules":            m.enumerateRules,
-		"com.microsoft:batch-delete-messages":      m.batchDelete,
-	}
-	fn, ok := ops[op]
-	if !ok {
-		return managementReply(statusNotImpl, fmt.Sprintf("management operation %q is not implemented", op))
+	var fn managementOp
+	switch op {
+	case "com.microsoft:renew-lock":
+		fn = m.renewLock
+	case "com.microsoft:update-disposition":
+		fn = m.updateDisposition
+	case "com.microsoft:peek-message":
+		fn = m.peek
+	case "com.microsoft:schedule-message":
+		fn = m.schedule
+	case "com.microsoft:cancel-scheduled-message":
+		fn = m.cancelScheduled
+	case "com.microsoft:receive-by-sequence-number":
+		fn = m.receiveBySequence
+	case "com.microsoft:renew-session-lock":
+		fn = m.renewSessionLock
+	case "com.microsoft:get-session-state":
+		fn = m.getSessionState
+	case "com.microsoft:set-session-state":
+		fn = m.setSessionState
+	case "com.microsoft:get-message-sessions":
+		fn = m.listSessions
+	case "com.microsoft:add-rule":
+		fn = m.addRule
+	case "com.microsoft:remove-rule":
+		fn = m.removeRule
+	case "com.microsoft:enumerate-rules":
+		fn = m.enumerateRules
+	case "com.microsoft:batch-delete-messages":
+		fn = m.batchDelete
+	default:
+		return managementErrorReply(statusNotImpl, amqp.CondNotImplemented, fmt.Sprintf("management operation %q is not implemented", op))
 	}
 	if right := managementRight(op); !m.h.authorized(ctx, m.addr.Entity.Path, right) {
-		return managementReply(statusUnauthorized, fmt.Sprintf("Unauthorized access. '%s' claim(s) are required to perform this operation. Resource: '%s'.", right.Names()[len(right.Names())-1], m.addr.Entity.DisplayPath()))
+		return managementErrorReply(statusUnauthorized, amqp.CondUnauthorizedAccess, fmt.Sprintf(
+			"Unauthorized access. '%s' claim(s) are required to perform this operation. Resource: '%s'.",
+			right.Names()[len(right.Names())-1], m.addr.Entity.DisplayPath()))
 	}
-	r := &request{}
+	if d, ok := managementTimeout(req.ApplicationProperties); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	r := &request{txnID: txnID}
 	r.body, _ = req.Value.(encoding.Map)
+	if len(r.txnID) == 0 {
+		r.txnID = extractTxnID(req.ApplicationProperties, r.body)
+	}
 	if name, ok := appProperty(req, "associated-link-name"); ok {
 		if id, ok := m.h.linkSessions.Load(name); ok {
 			r.session = id.(string)
@@ -75,13 +103,76 @@ func (m *management) handle(ctx context.Context, req *frames.Message, reply *amq
 	value, status, err := fn(ctx, r)
 	if err != nil {
 		m.h.logger().Debug("management operation failed", "op", op, "entity", m.addr.String(), "err", err)
-		return managementReply(rpcStatus(err), err.Error())
+		code, cond := rpcError(err)
+		return managementErrorReply(code, cond, err.Error())
 	}
 	resp := managementReply(status, "")
 	if value != nil {
 		resp.Value, resp.HasValue = value, true
 	}
 	return resp
+}
+
+// managementTimeout parses server-timeout or com.microsoft:server-timeout
+// (milliseconds) from request application properties. Non-positive values are
+// ignored because SDKs clamp sub-second deadlines to 0.
+func managementTimeout(props encoding.Map) (time.Duration, bool) {
+	if len(props) == 0 {
+		return 0, false
+	}
+	for _, key := range [2]string{"server-timeout", "com.microsoft:server-timeout"} {
+		v, ok := props.Get(key)
+		if !ok {
+			continue
+		}
+		var ms int64
+		switch v := v.(type) {
+		case uint32:
+			ms = int64(v)
+		case uint64:
+			ms = int64(min(v, 1<<40))
+		case int32:
+			ms = int64(v)
+		case int64:
+			ms = min(v, 1<<40)
+		case uint16:
+			ms = int64(v)
+		case int16:
+			ms = int64(v)
+		default:
+			return 0, false
+		}
+		if ms > 0 {
+			return time.Duration(ms) * time.Millisecond, true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+func extractTxnID(appProps, body encoding.Map) []byte {
+	if v, ok := appProps.Get("txn-id"); ok {
+		if b, ok := v.([]byte); ok && len(b) > 0 {
+			return b
+		}
+	}
+	if v, ok := get(body, "txn-id"); ok {
+		if b, ok := v.([]byte); ok && len(b) > 0 {
+			return b
+		}
+	}
+	return nil
+}
+
+// optionalSessionID returns the session scope for an operation that accepts
+// an optional session: the associated receiver link's session if present,
+// falling back to body["session-id"].
+func optionalSessionID(req *request) string {
+	if req.session != "" {
+		return req.session
+	}
+	id, _ := getString(req.body, "session-id")
+	return id
 }
 
 func (m *management) renewLock(ctx context.Context, req *request) (any, int32, error) {
@@ -118,22 +209,36 @@ func (m *management) updateDisposition(ctx context.Context, req *request) (any, 
 		}
 		props = stringKeyed(pm)
 	}
-	for _, tok := range tokens {
-		switch status {
-		case "completed":
-			err = m.h.Broker.Complete(ctx, m.addr, tok)
-		case "abandoned":
-			err = m.h.Broker.Abandon(ctx, m.addr, tok, props)
-		case "suspended":
-			err = m.h.Broker.DeadLetter(ctx, m.addr, tok, reason, desc, props)
-		case "defered", "deferred":
-			err = m.h.Broker.Defer(ctx, m.addr, tok, props)
-		default:
-			return nil, 0, badRequest("unknown disposition-status %q", status)
-		}
-		if err != nil {
+	var s broker.Settlement
+	switch status {
+	case "completed":
+		s = broker.Settlement{Kind: broker.SettleComplete}
+	case "abandoned":
+		s = broker.Settlement{Kind: broker.SettleAbandon, Props: props}
+	case "suspended":
+		s = broker.Settlement{Kind: broker.SettleDeadLetter, Reason: reason, Description: desc, Props: props}
+	case "defered", "deferred":
+		s = broker.Settlement{Kind: broker.SettleDefer, Props: props}
+	default:
+		return nil, 0, badRequest("unknown disposition-status %q", status)
+	}
+	if len(tokens) == 0 {
+		return nil, statusOK, nil
+	}
+	if len(req.txnID) > 0 {
+		if err := m.h.enlistManagementSettle(ctx, req.txnID, m.addr, tokens, s); err != nil {
 			return nil, 0, err
 		}
+		return nil, statusOK, nil
+	}
+	if len(tokens) == 1 {
+		if err := m.h.settleSingle(ctx, m.addr, broker.BatchSettlement{Token: tokens[0], Settlement: s}); err != nil {
+			return nil, 0, err
+		}
+		return nil, statusOK, nil
+	}
+	if err := m.h.Broker.SettleAll(ctx, m.addr, tokens, s); err != nil {
+		return nil, 0, err
 	}
 	return nil, statusOK, nil
 }
@@ -145,7 +250,7 @@ func (m *management) peek(ctx context.Context, req *request) (any, int32, error)
 	if count <= 0 {
 		count = 1
 	}
-	ds, err := m.h.Broker.Peek(ctx, m.addr, from, int(count), req.session)
+	ds, err := m.h.Broker.Peek(ctx, m.addr, from, int(count), optionalSessionID(req))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -177,13 +282,21 @@ func (m *management) schedule(ctx context.Context, req *request) (any, int32, er
 		if !ok || !isBytes {
 			return nil, 0, badRequest("messages[%d].message is %T, want binary", i, raw)
 		}
-		im, err := incomingMessage(payload)
+		im, err := scheduledMessage(entry, payload)
 		if err != nil {
 			return nil, 0, badRequest("messages[%d]: %v", i, err)
 		}
 		msgs = append(msgs, im)
 	}
-	seqs, err := m.h.Broker.Send(ctx, m.addr.String(), msgs)
+	var (
+		seqs []int64
+		err  error
+	)
+	if len(req.txnID) > 0 {
+		seqs, err = m.h.enlistSchedule(ctx, req.txnID, m.addr, msgs)
+	} else {
+		seqs, err = m.h.Broker.Send(ctx, m.addr.String(), msgs)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -194,11 +307,148 @@ func (m *management) schedule(ctx context.Context, req *request) (any, int32, er
 	return encoding.Map{{Key: "sequence-numbers", Value: arr}}, statusOK, nil
 }
 
+// scheduledMessage decodes an entry of com.microsoft:schedule-message, letting
+// wrapper map keys (message-id, session-id, partition-key, via-partition-key)
+// override or fill in the inner AMQP message metadata.
+func scheduledMessage(entry encoding.Map, payload []byte) (broker.IncomingMessage, error) {
+	info, err := frames.InspectIncoming(payload, false)
+	if err != nil {
+		return broker.IncomingMessage{}, err
+	}
+	wrapMsgID, hasWrapMsgID := get(entry, "message-id")
+	if wrapMsgID == nil {
+		hasWrapMsgID = false
+	}
+	wrapSessionID, hasWrapSessionID := getString(entry, "session-id")
+	if wrapSessionID == "" {
+		hasWrapSessionID = false
+	}
+	wrapPartKey, hasWrapPartKey := getString(entry, "partition-key")
+	if wrapPartKey == "" {
+		hasWrapPartKey = false
+	}
+	wrapViaPartKey, hasWrapViaPartKey := getString(entry, "via-partition-key")
+	if wrapViaPartKey == "" {
+		hasWrapViaPartKey = false
+	}
+
+	var curMsgID any
+	var curSessionID string
+	if info.Properties != nil {
+		curMsgID = info.Properties.MessageID
+		curSessionID = info.Properties.GroupID
+	}
+	finalMsgID := curMsgID
+	if hasWrapMsgID {
+		finalMsgID = wrapMsgID
+	} else if finalMsgID == nil {
+		finalMsgID = message.NewID()
+	}
+	finalSessionID := curSessionID
+	if hasWrapSessionID {
+		finalSessionID = wrapSessionID
+	}
+
+	var curPartKey, curViaPartKey string
+	if v, ok := info.MessageAnnotations.Get(annotationPartitionKey); ok {
+		curPartKey, _ = v.(string)
+	}
+	if v, ok := info.MessageAnnotations.Get(annotationViaPartitionKey); ok {
+		curViaPartKey, _ = v.(string)
+	}
+	finalPartKey := curPartKey
+	if hasWrapPartKey {
+		finalPartKey = wrapPartKey
+	}
+	finalViaPartKey := curViaPartKey
+	if hasWrapViaPartKey {
+		finalViaPartKey = wrapViaPartKey
+	}
+
+	needProps := !msgIDEqual(finalMsgID, curMsgID) || finalSessionID != curSessionID
+	needAnn := finalPartKey != curPartKey || finalViaPartKey != curViaPartKey
+
+	if needProps && !needAnn && finalSessionID == curSessionID {
+		if idStr, ok := finalMsgID.(string); ok {
+			payload, err = info.SpliceMessageID(payload, idStr)
+			if err != nil {
+				return broker.IncomingMessage{}, err
+			}
+			needProps = false
+		}
+	}
+	if needProps || needAnn {
+		payload, err = frames.RewriteMessage(payload, func(env *frames.Envelope) error {
+			if needProps {
+				if env.Properties == nil {
+					env.Properties = &frames.Properties{}
+				}
+				env.Properties.MessageID = finalMsgID
+				env.Properties.GroupID = finalSessionID
+				env.PropertiesModified = true
+			}
+			if finalPartKey != curPartKey {
+				env.MessageAnnotations.Set(annotationPartitionKey, finalPartKey)
+			}
+			if finalViaPartKey != curViaPartKey {
+				env.MessageAnnotations.Set(annotationViaPartitionKey, finalViaPartKey)
+			}
+			return nil
+		})
+		if err != nil {
+			return broker.IncomingMessage{}, err
+		}
+	}
+	if info.HasSymbolicDescriptors {
+		payload, err = frames.NormalizeSymbolicDescriptors(payload)
+		if err != nil {
+			return broker.IncomingMessage{}, err
+		}
+	}
+
+	im := broker.IncomingMessage{
+		Payload:         payload,
+		MessageID:       broker.MessageIDString(finalMsgID),
+		SessionID:       finalSessionID,
+		PartitionKey:    finalPartKey,
+		ViaPartitionKey: finalViaPartKey,
+	}
+	if h := info.Header; h != nil && h.TTL != nil && *h.TTL > 0 {
+		im.TimeToLive = *h.TTL
+	}
+	if v, ok := info.MessageAnnotations.Get(annotationScheduledTime); ok {
+		if t, ok := v.(time.Time); ok {
+			im.ScheduledEnqueueTime = t
+		}
+	}
+	return im, nil
+}
+
+func msgIDEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if ab, ok := a.([]byte); ok {
+		bb, ok := b.([]byte)
+		return ok && bytes.Equal(ab, bb)
+	}
+	if _, ok := b.([]byte); ok {
+		return false
+	}
+	return a == b
+}
+
 func (m *management) cancelScheduled(ctx context.Context, req *request) (any, int32, error) {
 	body := req.body
 	seqs, err := sequenceNumbers(body)
 	if err != nil {
 		return nil, 0, err
+	}
+	if len(req.txnID) > 0 {
+		return nil, statusOK, m.h.enlistCancelScheduled(ctx, req.txnID, m.addr, seqs)
 	}
 	return nil, statusOK, m.h.Broker.CancelScheduled(ctx, m.addr, seqs)
 }
@@ -219,7 +469,7 @@ func (m *management) batchDelete(ctx context.Context, req *request) (any, int32,
 		}
 		before = t
 	}
-	n, err := m.h.Broker.DeleteMessages(ctx, m.addr, int(count), before, req.session)
+	n, err := m.h.Broker.DeleteMessages(ctx, m.addr, int(count), before, optionalSessionID(req))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -240,7 +490,13 @@ func (m *management) receiveBySequence(ctx context.Context, req *request) (any, 
 	if v, _ := getInt64(body, "receiver-settle-mode"); v == 1 {
 		mode = broker.PeekLock
 	}
-	ds, err := m.h.Broker.ReceiveDeferred(ctx, m.addr, seqs, mode, req.session)
+	sess := optionalSessionID(req)
+	var ds []*broker.Delivery
+	if len(req.txnID) > 0 {
+		ds, err = m.h.enlistReceiveDeferred(ctx, req.txnID, m.addr, seqs, mode, sess)
+	} else {
+		ds, err = m.h.Broker.ReceiveDeferred(ctx, m.addr, seqs, mode, sess)
+	}
 	if err != nil {
 		return nil, 0, err
 	}

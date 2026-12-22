@@ -66,3 +66,16 @@ func TestFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestParseZeroAllocs(t *testing.T) {
+	for _, in := range []string{"PT30S", "PT1H30M", "P14D", "P1DT2H3M4.5S"} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if _, err := Parse(in); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("Parse(%q) allocated %.1f times/op, want 0", in, allocs)
+		}
+	}
+}

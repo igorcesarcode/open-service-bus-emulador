@@ -7,16 +7,16 @@ import (
 // SQLAction is a parsed SQL rule action: SET and REMOVE statements that
 // change the properties of a message copy.
 type SQLAction struct {
-	stmts  []statement
-	text   string
-	params Values
+	stmts      []statement
+	text       string
+	normParams map[string]any
 }
 
 // WithParameters returns a copy of a that resolves @name references to
 // params.
 func (a *SQLAction) WithParameters(params Values) *SQLAction {
 	c := *a
-	c.params = params
+	c.normParams = normalizeParams(params)
 	return &c
 }
 
@@ -79,13 +79,16 @@ func (a *SQLAction) String() string { return a.text }
 // statement cannot be applied, such as one that sets a read-only system
 // property; Service Bus dead-letters the message then.
 func (a *SQLAction) Apply(target MutableMessage) error {
-	m := &paramMutableMessage{MutableMessage: target, params: a.params}
+	var m Message = target
+	if len(a.normParams) > 0 {
+		m = &paramMutableMessage{MutableMessage: target, params: a.normParams}
+	}
 	for _, st := range a.stmts {
 		if st.remove {
 			if st.prop.scope == System {
 				return evalErrorf("REMOVE sys.%s: system properties cannot be removed", st.prop.name)
 			}
-			m.RemoveProperty(st.prop.name)
+			target.RemoveProperty(st.prop.name)
 			continue
 		}
 		v, err := st.value.eval(m)
@@ -99,10 +102,10 @@ func (a *SQLAction) Apply(target MutableMessage) error {
 			return evalErrorf("SET %s: unsupported value type", st.prop.name)
 		}
 		if st.prop.scope == System {
-			canonical, ok := SystemProperty(st.prop.name)
-			if !ok {
+			if !st.prop.validSys {
 				return evalErrorf("unknown system property sys.%s", st.prop.name)
 			}
+			canonical := st.prop.canonical
 			if !settable[canonical] {
 				return evalErrorf("system property sys.%s cannot be set", canonical)
 			}
@@ -114,14 +117,14 @@ func (a *SQLAction) Apply(target MutableMessage) error {
 			if !ok && v != nil {
 				s = formatValue(v)
 			}
-			if err := m.SetProperty(System, canonical, s); err != nil {
+			if err := target.SetProperty(System, canonical, s); err != nil {
 				return err
 			}
 			continue
 		}
 		if s, ok := v.(string); ok {
 			// A string sets typed properties by conversion.
-			if old, ok := m.Property(User, st.prop.name); ok {
+			if old, ok := target.Property(User, st.prop.name); ok {
 				switch normalize(old).(type) {
 				case time.Time:
 					t, err := time.Parse(time.RFC3339Nano, s)
@@ -138,7 +141,7 @@ func (a *SQLAction) Apply(target MutableMessage) error {
 				}
 			}
 		}
-		if err := m.SetProperty(User, st.prop.name, v); err != nil {
+		if err := target.SetProperty(User, st.prop.name, v); err != nil {
 			return err
 		}
 	}

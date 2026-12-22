@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS rules (
 --   subqueue: 0 active, 1 dead-letter, 2 transfer dead-letter
 --   state:    0 active, 1 deferred, 2 scheduled
 -- Times are Unix milliseconds; expires_at 0 means never.
+-- Payloads <= 4096 bytes are stored inline in payload (blob_size = 0);
+-- larger payloads are stored in message_blobs with payload = X'' and
+-- blob_size = length, so lock/unlock updates do not rewrite large blobs.
 CREATE TABLE IF NOT EXISTS messages (
     id                 INTEGER PRIMARY KEY,
     entity_id          INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
@@ -52,37 +55,57 @@ CREATE TABLE IF NOT EXISTS messages (
     origin_seq         INTEGER NOT NULL DEFAULT 0,
     -- The partition of a message of a partitioned entity, which is the high
     -- bits of the sequence number clients see.
-    partition          INTEGER NOT NULL DEFAULT 0
+    partition          INTEGER NOT NULL DEFAULT 0,
+    -- Non-zero when the payload is stored in message_blobs instead of inline.
+    blob_size          INTEGER NOT NULL DEFAULT 0
 );
 
--- Delivery order within a sub-queue.
-CREATE INDEX IF NOT EXISTS messages_order
-    ON messages(entity_id, subqueue, state, seq);
--- Session-aware delivery order.
--- Only messages of sessions are in it. It replaces messages_session, which
--- held every message.
-CREATE INDEX IF NOT EXISTS messages_by_session
-    ON messages(entity_id, subqueue, session_id, state, seq) WHERE session_id IS NOT NULL;
-DROP INDEX IF EXISTS messages_session;
--- Messages without a lock, in delivery order. Receivers skip the locked ones
--- at the head of a queue through it, instead of walking past them in
--- messages_order, and the cost no longer grows with the messages in flight.
+-- Overflow payloads (> 4096 bytes) kept separate from mutable lock columns.
+CREATE TABLE IF NOT EXISTS message_blobs (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    payload    BLOB NOT NULL
+);
+
+-- Unlocked messages in delivery order. Receivers skip locked messages at the
+-- head of a queue in O(log N) regardless of in-flight count.
 CREATE INDEX IF NOT EXISTS messages_ready
     ON messages(entity_id, subqueue, state, seq) WHERE lock_token IS NULL;
+
+-- Lock token lookup (unique across all locked messages).
 CREATE UNIQUE INDEX IF NOT EXISTS messages_lock
     ON messages(lock_token) WHERE lock_token IS NOT NULL;
--- By sub-queue and sequence: peek, purge and the sequence lookups. It
--- replaces messages_seq, which had no sub-queue.
+
+-- By sub-queue and sequence: peek, purge, sequence lookups, cascade delete.
 CREATE INDEX IF NOT EXISTS messages_entity_subqueue_seq
     ON messages(entity_id, subqueue, seq);
-DROP INDEX IF EXISTS messages_seq;
+
+-- Session-scoped ordering for peek, purge and session enumeration (no temp B-tree).
+CREATE INDEX IF NOT EXISTS messages_by_session
+    ON messages(entity_id, subqueue, session_id, seq) WHERE session_id IS NOT NULL;
+
+-- Unlocked session messages in delivery order (skips locked head of a session
+-- and supports loose index scan for NextAvailableSession).
+CREATE INDEX IF NOT EXISTS messages_session_ready
+    ON messages(entity_id, subqueue, session_id, state, seq)
+    WHERE session_id IS NOT NULL AND lock_token IS NULL;
+
+-- Currently locked messages of a session, for SetSessionMessageLocks and
+-- UnlockSessionMessages without scanning unlocked session backlog.
+CREATE INDEX IF NOT EXISTS messages_session_locked
+    ON messages(entity_id, session_id)
+    WHERE session_id IS NOT NULL AND lock_token IS NOT NULL;
+
 -- Timers processed by the background scheduler.
 CREATE INDEX IF NOT EXISTS messages_expiry
-    ON messages(expires_at) WHERE expires_at > 0 AND subqueue = 0;
+    ON messages(expires_at) WHERE expires_at > 0 AND subqueue = 0 AND state <> 2;
 CREATE INDEX IF NOT EXISTS messages_scheduled
     ON messages(visible_at) WHERE state = 2;
+CREATE INDEX IF NOT EXISTS messages_scheduled_seq
+    ON messages(entity_id, seq) WHERE state = 2;
+CREATE INDEX IF NOT EXISTS messages_scheduled_origin
+    ON messages(entity_id, origin_seq) WHERE state = 2 AND origin_seq > 0;
 CREATE INDEX IF NOT EXISTS messages_locked
-    ON messages(locked_until) WHERE locked_until > 0;
+    ON messages(locked_until, entity_id) WHERE locked_until > 0;
 
 -- Message sessions: lock holder and state.
 CREATE TABLE IF NOT EXISTS sessions (
@@ -95,10 +118,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     PRIMARY KEY (entity_id, session_id)
 );
 
--- Session lock expiry, for the timers. Sessions are never deleted, so
--- without it every timer run reads them all.
+-- Covering index for session lock expiry timers.
 CREATE INDEX IF NOT EXISTS sessions_locked
-    ON sessions(locked_until) WHERE locked_until > 0;
+    ON sessions(locked_until, entity_id) WHERE locked_until > 0;
 
 -- Message ids seen recently, for duplicate detection.
 CREATE TABLE IF NOT EXISTS duplicates (
@@ -107,71 +129,10 @@ CREATE TABLE IF NOT EXISTS duplicates (
     seen_at    INTEGER NOT NULL,
     PRIMARY KEY (entity_id, message_id)
 );
--- Purging the records that left the detection window, oldest first, reads
--- only those.
-CREATE INDEX IF NOT EXISTS duplicates_seen ON duplicates(entity_id, seen_at);
 
--- Bytes stored per entity, kept by triggers so quotas need no scan.
-CREATE TABLE IF NOT EXISTS entity_sizes (
-    entity_id  INTEGER PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
-    size_bytes INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TRIGGER IF NOT EXISTS messages_size_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO entity_sizes (entity_id, size_bytes) VALUES (NEW.entity_id, LENGTH(NEW.payload))
-        ON CONFLICT (entity_id) DO UPDATE SET size_bytes = size_bytes + excluded.size_bytes;
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_size_delete AFTER DELETE ON messages BEGIN
-    UPDATE entity_sizes SET size_bytes = size_bytes - LENGTH(OLD.payload) WHERE entity_id = OLD.entity_id;
-END;
-
--- Updates rewrite every column, so only real size changes adjust totals.
-CREATE TRIGGER IF NOT EXISTS messages_size_update AFTER UPDATE OF payload, entity_id ON messages
-    WHEN LENGTH(OLD.payload) <> LENGTH(NEW.payload) OR OLD.entity_id <> NEW.entity_id
-BEGIN
-    UPDATE entity_sizes SET size_bytes = size_bytes - LENGTH(OLD.payload) WHERE entity_id = OLD.entity_id;
-    INSERT INTO entity_sizes (entity_id, size_bytes) VALUES (NEW.entity_id, LENGTH(NEW.payload))
-        ON CONFLICT (entity_id) DO UPDATE SET size_bytes = size_bytes + excluded.size_bytes;
-END;
-
--- Recomputed at every start, which repairs totals of older databases.
-DELETE FROM entity_sizes;
-INSERT INTO entity_sizes (entity_id, size_bytes)
-    SELECT entity_id, SUM(LENGTH(payload)) FROM messages GROUP BY entity_id;
-
--- Messages per entity, sub-queue and state, kept by triggers so counting is a
--- read of a few rows instead of a walk over every message.
-CREATE TABLE IF NOT EXISTS entity_counts (
-    entity_id INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-    subqueue  INTEGER NOT NULL,
-    state     INTEGER NOT NULL,
-    n         INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (entity_id, subqueue, state)
-) WITHOUT ROWID;
-
-CREATE TRIGGER IF NOT EXISTS messages_count_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO entity_counts (entity_id, subqueue, state, n) VALUES (NEW.entity_id, NEW.subqueue, NEW.state, 1)
-        ON CONFLICT (entity_id, subqueue, state) DO UPDATE SET n = n + 1;
-END;
-
-CREATE TRIGGER IF NOT EXISTS messages_count_delete AFTER DELETE ON messages BEGIN
-    UPDATE entity_counts SET n = n - 1 WHERE entity_id = OLD.entity_id AND subqueue = OLD.subqueue AND state = OLD.state;
-END;
-
--- Updates rewrite every column, so only a move between groups changes counts.
-CREATE TRIGGER IF NOT EXISTS messages_count_update AFTER UPDATE OF state, subqueue, entity_id ON messages
-    WHEN OLD.state <> NEW.state OR OLD.subqueue <> NEW.subqueue OR OLD.entity_id <> NEW.entity_id
-BEGIN
-    UPDATE entity_counts SET n = n - 1 WHERE entity_id = OLD.entity_id AND subqueue = OLD.subqueue AND state = OLD.state;
-    INSERT INTO entity_counts (entity_id, subqueue, state, n) VALUES (NEW.entity_id, NEW.subqueue, NEW.state, 1)
-        ON CONFLICT (entity_id, subqueue, state) DO UPDATE SET n = n + 1;
-END;
-
--- Recomputed at every start, which repairs counts of older databases.
-DELETE FROM entity_counts;
-INSERT INTO entity_counts (entity_id, subqueue, state, n)
-    SELECT entity_id, subqueue, state, COUNT(*) FROM messages GROUP BY entity_id, subqueue, state;
+-- Covering index for purging expired duplicate records oldest first without a temp B-tree.
+CREATE INDEX IF NOT EXISTS duplicates_seen
+    ON duplicates(entity_id, seen_at, message_id);
 
 -- Metrics in one-minute buckets. entity is the normalized path of a queue,
 -- topic or subscription, or "" for the namespace; minute is the Unix time
@@ -199,7 +160,7 @@ CREATE TABLE IF NOT EXISTS activity_log (
     detail    TEXT    NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS activity_log_time ON activity_log(time);
+CREATE INDEX IF NOT EXISTS activity_log_time_id ON activity_log(time DESC, id DESC);
 
 -- Shared access policies. scope is the normalized path of a queue or
 -- topic, or "" for the namespace. rights is a bit set: 1 Listen, 2 Send,
@@ -226,10 +187,10 @@ CREATE TABLE IF NOT EXISTS role_assignments (
 -- Geo-DR aliases of the namespaces of one server, kept in the default
 -- namespace's database so that a failover survives a restart.
 CREATE TABLE IF NOT EXISTS geodr_aliases (
-    alias     TEXT PRIMARY KEY,
+    alias        TEXT PRIMARY KEY,
     primary_ns   TEXT    NOT NULL,
     secondary_ns TEXT    NOT NULL,
-    paired    INTEGER NOT NULL
+    paired       INTEGER NOT NULL
 ) WITHOUT ROWID;
 
 -- Namespace settings that are not entities: tags, locks and encryption,

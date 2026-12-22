@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -358,6 +359,55 @@ func DeclaredPolicy(scope, name string, rights auth.Right, primary, secondary st
 	return p
 }
 
+// jsonValues decodes a JSON object into filter.Values, preserving integer
+// numbers as int64 (instead of float64) so SQL parameters and correlation
+// properties keep their exact numeric types.
+type jsonValues filter.Values
+
+func (v *jsonValues) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	if raw == nil {
+		*v = nil
+		return nil
+	}
+	out := make(jsonValues, len(raw))
+	for k, val := range raw {
+		switch x := val.(type) {
+		case nil, bool, string:
+			out[k] = x
+		case json.Number:
+			if i, err := x.Int64(); err == nil {
+				out[k] = i
+				continue
+			}
+			f, err := x.Float64()
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return fmt.Errorf("parameter %q: invalid number %q", k, x)
+			}
+			out[k] = f
+		default:
+			return fmt.Errorf("parameter %q: unsupported value type %T", k, val)
+		}
+	}
+	*v = out
+	return nil
+}
+
+// jsonSQL is the SQL filter or action object of a rule in Config.json.
+// CompatibilityLevel and RequiresPreprocessing are accepted for compatibility
+// with Azure / official emulator configs.
+type jsonSQL struct {
+	SQLExpression         string
+	Parameters            jsonValues
+	CompatibilityLevel    *int
+	RequiresPreprocessing *bool
+}
+
 // jsonRule is a rule of the official format. JSON names match fields
 // case-insensitively, so "SqlFilter" fills SQLFilter.
 type jsonRule struct {
@@ -365,19 +415,20 @@ type jsonRule struct {
 	Properties struct {
 		FilterType        string
 		CorrelationFilter *struct {
-			ContentType      string
-			CorrelationID    string
-			Label            string
-			Subject          string
-			MessageID        string
-			ReplyTo          string
-			ReplyToSessionID string
-			SessionID        string
-			To               string
-			Properties       map[string]any
+			ContentType           string
+			CorrelationID         string
+			Label                 string
+			Subject               string
+			MessageID             string
+			ReplyTo               string
+			ReplyToSessionID      string
+			SessionID             string
+			To                    string
+			Properties            jsonValues
+			RequiresPreprocessing *bool
 		}
-		SQLFilter *struct{ SQLExpression string }
-		Action    *struct{ SQLExpression string }
+		SQLFilter *jsonSQL
+		Action    *jsonSQL
 	}
 }
 
@@ -385,12 +436,16 @@ func (j *jsonRule) rule() (broker.Rule, error) {
 	r := broker.Rule{Name: j.Name}
 	p := j.Properties
 	switch strings.ToLower(p.FilterType) {
-	case "sql":
+	case "sql", "sqlfilter":
 		if p.SQLFilter == nil {
 			return r, errors.New("FilterType Sql needs a SqlFilter")
 		}
-		r.Filter = broker.RuleFilter{Kind: broker.FilterSQL, SQL: p.SQLFilter.SQLExpression}
-	case "correlation":
+		r.Filter = broker.RuleFilter{
+			Kind:       broker.FilterSQL,
+			SQL:        p.SQLFilter.SQLExpression,
+			Parameters: filter.Values(p.SQLFilter.Parameters),
+		}
+	case "correlation", "correlationfilter":
 		if p.CorrelationFilter == nil {
 			return r, errors.New("FilterType Correlation needs a CorrelationFilter")
 		}
@@ -408,17 +463,18 @@ func (j *jsonRule) rule() (broker.Rule, error) {
 			SessionID:        c.SessionID,
 			ReplyToSessionID: c.ReplyToSessionID,
 			ContentType:      c.ContentType,
-			Properties:       c.Properties,
+			Properties:       filter.Values(c.Properties),
 		}}
-	case "true":
+	case "true", "truefilter":
 		r.Filter = broker.RuleFilter{Kind: broker.FilterTrue}
-	case "false":
+	case "false", "falsefilter":
 		r.Filter = broker.RuleFilter{Kind: broker.FilterFalse}
 	default:
 		return r, fmt.Errorf("unknown FilterType %q: want Sql, Correlation, True or False", p.FilterType)
 	}
 	if p.Action != nil {
 		r.Action = p.Action.SQLExpression
+		r.ActionParameters = filter.Values(p.Action.Parameters)
 	}
 	return r, ValidateRule(r)
 }
@@ -459,8 +515,15 @@ type jsonProperties struct {
 	SupportOrdering                           *bool          `json:",omitempty"`
 	ForwardTo                                 *string        `json:",omitempty"`
 	ForwardDeadLetteredMessagesTo             *string        `json:",omitempty"`
-	MaxMessageSizeInKilobytes                 *int64         `json:",omitempty"`
-	UserMetadata                              *string        `json:",omitempty"`
+	MaxMessageSizeInKilobytes *int64  `json:",omitempty"`
+	UserMetadata              *string `json:",omitempty"`
+	// Benign Azure / official emulator fields accepted on import so real
+	// Azure exports load without triggering unknown-field errors. They are
+	// omitted on export unless set.
+	IsExpress                         *bool `json:",omitempty"`
+	IsAnonymousAccessible             *bool `json:",omitempty"`
+	EnableSubscriptionPartitioning    *bool `json:",omitempty"`
+	FilteringMessagesBeforePublishing *bool `json:",omitempty"`
 }
 
 func (j *jsonProperties) apply(kind broker.EntityKind) (broker.Properties, error) {
@@ -478,7 +541,11 @@ func (j *jsonProperties) apply(kind broker.EntityKind) (broker.Properties, error
 	set(&p.Status, j.Status)
 	setDuration(&p.AutoDeleteOnIdle, j.AutoDeleteOnIdle)
 	set(&p.EnablePartitioning, j.EnablePartitioning)
-	set(&p.EnableExpress, j.EnableExpress)
+	if j.EnableExpress != nil {
+		p.EnableExpress = *j.EnableExpress
+	} else if j.IsExpress != nil {
+		p.EnableExpress = *j.IsExpress
+	}
 	set(&p.SupportOrdering, j.SupportOrdering)
 	set(&p.ForwardTo, j.ForwardTo)
 	set(&p.ForwardDeadLetteredMessagesTo, j.ForwardDeadLetteredMessagesTo)

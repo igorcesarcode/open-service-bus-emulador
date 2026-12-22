@@ -1,5 +1,10 @@
 package store
 
+import (
+	"database/sql/driver"
+	"io"
+)
+
 // Policy is a shared access policy row.
 type Policy struct {
 	Scope, Name              string
@@ -9,32 +14,58 @@ type Policy struct {
 
 // Policies returns every shared access policy.
 func (t *Tx) Policies() ([]Policy, error) {
-	rows, err := t.query(`SELECT scope, name, rights, primary_key, secondary_key FROM auth_policies ORDER BY scope, name`)
+	h, err := t.ensureConn()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []Policy
-	for rows.Next() {
-		var p Policy
-		if err := rows.Scan(&p.Scope, &p.Name, &p.Rights, &p.PrimaryKey, &p.SecondaryKey); err != nil {
-			return nil, err
+	err = h.queryRaw(stmtSelectPolicies, 0, func(rows driver.Rows) error {
+		vals := h.prepScanVals(5)
+		defer h.clearScanVals(5)
+		for {
+			if err := rows.Next(vals); err == io.EOF {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			out = append(out, Policy{
+				Scope:        asString(vals[0]),
+				Name:         asString(vals[1]),
+				Rights:       int(asInt64(vals[2])),
+				PrimaryKey:   asString(vals[3]),
+				SecondaryKey: asString(vals[4]),
+			})
 		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	})
+	return out, err
 }
 
 // SavePolicy inserts or replaces a policy.
 func (t *Tx) SavePolicy(p Policy) error {
-	_, err := t.exec(`INSERT OR REPLACE INTO auth_policies (scope, name, rights, primary_key, secondary_key) VALUES (?, ?, ?, ?, ?)`,
-		p.Scope, p.Name, p.Rights, p.PrimaryKey, p.SecondaryKey)
+	h, err := t.ensureConn()
+	if err != nil {
+		return err
+	}
+	nv := h.prepNV(5)
+	nv[0].Value = p.Scope
+	nv[1].Value = p.Name
+	nv[2].Value = int64(p.Rights)
+	nv[3].Value = p.PrimaryKey
+	nv[4].Value = p.SecondaryKey
+	_, err = t.execPrepared(h, stmtSavePolicy, 5)
 	return err
 }
 
 // DeletePolicy removes a policy.
 func (t *Tx) DeletePolicy(scope, name string) error {
-	_, err := t.exec(`DELETE FROM auth_policies WHERE scope = ? AND name = ?`, scope, name)
+	h, err := t.ensureConn()
+	if err != nil {
+		return err
+	}
+	nv := h.prepNV(2)
+	nv[0].Value = scope
+	nv[1].Value = name
+	_, err = t.execPrepared(h, stmtDeletePolicy, 2)
 	return err
 }
 
@@ -46,30 +77,53 @@ type Assignment struct {
 
 // Assignments returns every role assignment.
 func (t *Tx) Assignments() ([]Assignment, error) {
-	rows, err := t.query(`SELECT id, principal, role, scope FROM role_assignments ORDER BY id`)
+	h, err := t.ensureConn()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []Assignment
-	for rows.Next() {
-		var a Assignment
-		if err := rows.Scan(&a.ID, &a.Principal, &a.Role, &a.Scope); err != nil {
-			return nil, err
+	err = h.queryRaw(stmtSelectAssignments, 0, func(rows driver.Rows) error {
+		vals := h.prepScanVals(4)
+		defer h.clearScanVals(4)
+		for {
+			if err := rows.Next(vals); err == io.EOF {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			out = append(out, Assignment{
+				ID:        asInt64(vals[0]),
+				Principal: asString(vals[1]),
+				Role:      asString(vals[2]),
+				Scope:     asString(vals[3]),
+			})
 		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	})
+	return out, err
 }
 
 // AddAssignment inserts an assignment unless it exists.
 func (t *Tx) AddAssignment(a Assignment) error {
-	_, err := t.exec(`INSERT OR IGNORE INTO role_assignments (principal, role, scope) VALUES (?, ?, ?)`, a.Principal, a.Role, a.Scope)
+	h, err := t.ensureConn()
+	if err != nil {
+		return err
+	}
+	nv := h.prepNV(3)
+	nv[0].Value = a.Principal
+	nv[1].Value = a.Role
+	nv[2].Value = a.Scope
+	_, err = t.execPrepared(h, stmtAddAssignment, 3)
 	return err
 }
 
 // DeleteAssignment removes an assignment by id.
 func (t *Tx) DeleteAssignment(id int64) error {
-	_, err := t.exec(`DELETE FROM role_assignments WHERE id = ?`, id)
+	h, err := t.ensureConn()
+	if err != nil {
+		return err
+	}
+	nv := h.prepNV(1)
+	nv[0].Value = id
+	_, err = t.execPrepared(h, stmtDeleteAssignment, 1)
 	return err
 }

@@ -136,23 +136,40 @@ func (*TransactionalState) isDeliveryState() {}
 
 // MarshalAMQP implements encoding.Marshaler.
 func (s *Declared) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeDeclared, s.TxnID))
+	w.WriteDescriptorCode(codeDeclared)
+	m := w.BeginList()
+	if s.TxnID != nil {
+		w.WriteBinary(s.TxnID)
+		w.EndList(m, 1)
+	} else {
+		w.EndList(m, 0)
+	}
+	return nil
 }
 
 // MarshalAMQP implements encoding.Marshaler.
 func (s *TransactionalState) MarshalAMQP(w *encoding.Writer) error {
-	return w.Write(composite(codeTransactionalState, s.TxnID, stateValue(s.Outcome)))
-}
-
-func decodeTransactionalState(f *fields) (*TransactionalState, error) {
-	id, _ := f.at(0).([]byte)
-	s := &TransactionalState{TxnID: id}
-	if f.present(1) {
-		out, err := DecodeDeliveryState(f.at(1))
-		if err != nil {
-			return nil, err
-		}
-		s.Outcome = out
+	n := 0
+	switch {
+	case s.Outcome != nil:
+		n = 2
+	case s.TxnID != nil:
+		n = 1
 	}
-	return s, f.err
+	w.WriteDescriptorCode(codeTransactionalState)
+	m := w.BeginList()
+	if n > 0 {
+		if s.TxnID != nil {
+			w.WriteBinary(s.TxnID)
+		} else {
+			w.WriteNull()
+		}
+	}
+	if n > 1 {
+		if err := s.Outcome.MarshalAMQP(w); err != nil {
+			return err
+		}
+	}
+	w.EndList(m, n)
+	return nil
 }

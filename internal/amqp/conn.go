@@ -16,53 +16,69 @@ import (
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/frames"
 )
 
-// conn is one AMQP connection. All protocol state is owned by the frame
-// loop goroutine (run); other goroutines interact with it through post.
+const (
+	connBufSize    = 64 * 1024
+	connQueueDepth = 128
+	connMaxDrain   = 64
+)
+
+// conn is one AMQP connection. All protocol state and socket writes are owned
+// by the frame loop goroutine (serve/run); other goroutines interact with it
+// through post.
 type conn struct {
 	server *Server
 	nc     net.Conn
 	log    *slog.Logger
 	br     *bufio.Reader
+	bw     *bufio.Writer
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	// Negotiated during open.
-	remoteOpen   *frames.Open
-	maxFrameIn   uint32
-	maxFrameOut  uint32
-	remoteIdle   time.Duration
-	channelMax   uint16
-	saslIdentity string
+	remoteOpen  *frames.Open
+	maxFrameIn  uint32
+	maxFrameOut uint32
+	remoteIdle  time.Duration
+	channelMax  uint16
 
 	sessionsIn  map[uint16]*Session
 	sessionsOut map[uint16]*Session
 
-	reqs     chan func()
+	reqMu     sync.Mutex
+	reqQ      []func()
+	reqHead   int
+	reqClosed bool
+	reqWake   chan struct{}
+
 	done     chan struct{}
+	closed   atomic.Bool
 	stopOnce sync.Once
 	stopErr  *frames.Error
 	stopMu   sync.Mutex
 	stopCh   chan struct{}
 
-	writeMu   sync.Mutex
-	lastWrite atomic.Int64
+	// Owned exclusively by serve/run goroutine.
+	writeScratch []byte
+	lastWrite    time.Time
 }
 
 func newConn(s *Server, nc net.Conn) *conn {
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), connDataKey{}, &sync.Map{}))
 	return &conn{
-		server:      s,
-		nc:          nc,
-		log:         s.logger().With("remote", nc.RemoteAddr().String()),
-		br:          bufio.NewReaderSize(nc, 64*1024),
-		ctx:         ctx,
-		cancel:      cancel,
-		sessionsIn:  make(map[uint16]*Session),
-		sessionsOut: make(map[uint16]*Session),
-		reqs:        make(chan func()),
-		done:        make(chan struct{}),
-		stopCh:      make(chan struct{}),
+		server:       s,
+		nc:           nc,
+		log:          s.logger().With("remote", nc.RemoteAddr().String()),
+		br:           bufio.NewReaderSize(nc, connBufSize),
+		bw:           bufio.NewWriterSize(nc, connBufSize),
+		ctx:          ctx,
+		cancel:       cancel,
+		sessionsIn:   make(map[uint16]*Session),
+		sessionsOut:  make(map[uint16]*Session),
+		reqWake:      make(chan struct{}, 1),
+		done:         make(chan struct{}),
+		stopCh:       make(chan struct{}),
+		writeScratch: make([]byte, 0, 256),
 	}
 }
 
@@ -76,26 +92,102 @@ func (c *conn) shutdown(err *frames.Error) {
 	})
 }
 
-// post runs fn on the frame loop. It reports false if the connection has
-// already finished.
-func (c *conn) post(fn func()) bool {
-	select {
-	case c.reqs <- fn:
-		return true
-	case <-c.done:
+// enqueueReq appends fn to the FIFO frame-loop request queue without blocking
+// or spawning goroutines. It reports false once the connection has closed.
+func (c *conn) enqueueReq(fn func()) bool {
+	if c.closed.Load() {
 		return false
 	}
+	c.reqMu.Lock()
+	if c.reqClosed {
+		c.reqMu.Unlock()
+		return false
+	}
+	wasEmpty := c.reqHead == len(c.reqQ)
+	c.reqQ = append(c.reqQ, fn)
+	c.reqMu.Unlock()
+	if wasEmpty {
+		select {
+		case c.reqWake <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+// post schedules fn to run on the frame loop in FIFO order. It reports false
+// if the connection has already finished.
+func (c *conn) post(fn func()) bool {
+	return c.enqueueReq(fn)
+}
+
+// postNonBlocking schedules fn to run on the frame loop in strict FIFO order
+// without blocking or spawning goroutines (safe to invoke from the frame loop
+// itself).
+func (c *conn) postNonBlocking(fn func()) {
+	c.enqueueReq(fn)
+}
+
+// drainReqs runs up to connMaxDrain queued callbacks on the frame loop.
+func (c *conn) drainReqs(batch *[]func()) {
+	c.reqMu.Lock()
+	avail := len(c.reqQ) - c.reqHead
+	if avail == 0 {
+		c.reqMu.Unlock()
+		return
+	}
+	n := min(avail, connMaxDrain)
+	out := (*batch)[:0]
+	out = append(out, c.reqQ[c.reqHead:c.reqHead+n]...)
+	clear(c.reqQ[c.reqHead : c.reqHead+n])
+	c.reqHead += n
+	more := c.reqHead < len(c.reqQ)
+	if !more {
+		c.reqHead = 0
+		if cap(c.reqQ) > 256 {
+			c.reqQ = nil
+		} else {
+			c.reqQ = c.reqQ[:0]
+		}
+	}
+	c.reqMu.Unlock()
+	if more {
+		select {
+		case c.reqWake <- struct{}{}:
+		default:
+		}
+	}
+	for i, fn := range out {
+		fn()
+		out[i] = nil
+	}
+	*batch = out[:0]
+}
+
+func (c *conn) closeReqs() {
+	c.reqMu.Lock()
+	c.reqClosed = true
+	clear(c.reqQ[c.reqHead:])
+	c.reqQ = nil
+	c.reqHead = 0
+	c.reqMu.Unlock()
 }
 
 func (c *conn) serve() {
 	defer c.nc.Close()
 	defer c.cancel()
-	defer close(c.done)
+	defer func() {
+		c.closed.Store(true)
+		c.closeReqs()
+		close(c.done)
+	}()
 
 	// A peer that connects but never completes the handshake must not hold
 	// up shutdown, so unblock its reads when shutdown is requested.
 	handshakeDone := make(chan struct{})
+	stopperDone := make(chan struct{})
 	go func() {
+		defer close(stopperDone)
 		select {
 		case <-c.stopCh:
 			c.nc.SetDeadline(time.Now())
@@ -104,6 +196,7 @@ func (c *conn) serve() {
 	}()
 	err := c.handshake()
 	close(handshakeDone)
+	<-stopperDone
 	if err != nil {
 		if !errors.Is(err, io.EOF) {
 			c.log.Debug("amqp handshake failed", "err", err)
@@ -118,12 +211,9 @@ func (c *conn) serve() {
 		defer c.server.OnDisconnect(c.ctx)
 	}
 
-	incoming := make(chan frames.Frame)
+	incoming := make(chan frames.Frame, connQueueDepth)
 	readErr := make(chan error, 1)
 	go c.readLoop(incoming, readErr)
-
-	stopHeartbeat := c.startHeartbeat()
-	defer stopHeartbeat()
 
 	err = c.run(incoming, readErr)
 	c.teardown()
@@ -138,6 +228,12 @@ func (c *conn) serve() {
 func (c *conn) handshake() error {
 	c.nc.SetDeadline(time.Now().Add(handshakeTimeout))
 	defer c.nc.SetDeadline(time.Time{})
+	select {
+	case <-c.stopCh:
+		c.nc.SetDeadline(time.Now())
+		return ErrServerClosed
+	default:
+	}
 
 	hdr, err := c.readProtocolHeader()
 	if err != nil {
@@ -153,10 +249,14 @@ func (c *conn) handshake() error {
 	}
 	if hdr != frames.ProtocolHeaderAMQP {
 		// Reply with the header we support, then close, as the spec requires.
-		c.write(frames.ProtocolHeaderAMQP[:])
+		_ = c.writeRaw(frames.ProtocolHeaderAMQP[:])
+		_ = c.flush()
 		return fmt.Errorf("unsupported protocol header % x", hdr)
 	}
-	if err := c.write(frames.ProtocolHeaderAMQP[:]); err != nil {
+	if err := c.writeRaw(frames.ProtocolHeaderAMQP[:]); err != nil {
+		return err
+	}
+	if err := c.flush(); err != nil {
 		return err
 	}
 
@@ -185,12 +285,15 @@ func (c *conn) handshake() error {
 
 	maxFrame := c.maxFrameIn
 	channelMax := c.channelMax
-	return c.writeFrame(frames.TypeAMQP, 0, &frames.Open{
+	if err := c.writeFrame(frames.TypeAMQP, 0, &frames.Open{
 		ContainerID:  c.server.containerID(),
 		MaxFrameSize: &maxFrame,
 		ChannelMax:   &channelMax,
 		IdleTimeout:  c.server.IdleTimeout,
-	}, nil)
+	}, nil); err != nil {
+		return err
+	}
+	return c.flush()
 }
 
 func (s *Server) containerID() string {
@@ -207,14 +310,17 @@ func (c *conn) readProtocolHeader() ([8]byte, error) {
 }
 
 // negotiateSASL accepts the ANONYMOUS, PLAIN and MSSBCBS mechanisms.
-// Credentials are not checked here: Service Bus clients authenticate through
-// CBS, and MSSBCBS, the mechanism the .NET SDK insists on, only says so.
+// Credentials for PLAIN are validated via Server.AuthenticatePlain when set;
+// otherwise CBS handles authorization on Service Bus connections.
 func (c *conn) negotiateSASL() error {
-	if err := c.write(frames.ProtocolHeaderSASL[:]); err != nil {
+	if err := c.writeRaw(frames.ProtocolHeaderSASL[:]); err != nil {
 		return err
 	}
 	mechs := &frames.SASLMechanisms{Mechanisms: []encoding.Symbol{"ANONYMOUS", "PLAIN", "MSSBCBS"}}
 	if err := c.writeFrame(frames.TypeSASL, 0, mechs, nil); err != nil {
+		return err
+	}
+	if err := c.flush(); err != nil {
 		return err
 	}
 	f, err := frames.ReadFrame(c.br, frames.MinMaxFrameSize*8)
@@ -226,21 +332,48 @@ func (c *conn) negotiateSASL() error {
 		return fmt.Errorf("expected sasl-init, got %T", f.Body)
 	}
 	code := frames.SASLCodeOK
+	var authErr error
 	switch init.Mechanism {
 	case "ANONYMOUS", "MSSBCBS":
 	case "PLAIN":
 		// The initial response is "authzid\x00authcid\x00password".
-		if parts := splitNUL(init.InitialResponse); len(parts) == 3 {
-			c.saslIdentity = string(parts[1])
+		parts := splitNUL(init.InitialResponse)
+		if len(parts) != 3 {
+			code = frames.SASLCodeAuth
+			authErr = fmt.Errorf("malformed SASL PLAIN initial response")
+		} else {
+			authzid, authcid, passwd := string(parts[0]), string(parts[1]), string(parts[2])
+			if c.server.AuthenticatePlain != nil {
+				identity, err := c.server.AuthenticatePlain(c.ctx, authzid, authcid, passwd)
+				if err != nil {
+					code = frames.SASLCodeAuth
+					authErr = err
+				} else if identity != nil {
+					if data := ConnData(c.ctx); data != nil {
+						data.Store(saslIdentityKey{}, identity)
+					}
+				}
+			} else if authcid != "" {
+				if data := ConnData(c.ctx); data != nil {
+					data.Store(saslIdentityKey{}, authcid)
+				}
+			}
 		}
 	default:
 		code = frames.SASLCodeAuth
+		authErr = fmt.Errorf("unsupported SASL mechanism %q", init.Mechanism)
 	}
 	if err := c.writeFrame(frames.TypeSASL, 0, &frames.SASLOutcome{Code: code}, nil); err != nil {
 		return err
 	}
+	if err := c.flush(); err != nil {
+		return err
+	}
 	if code != frames.SASLCodeOK {
-		return fmt.Errorf("unsupported SASL mechanism %q", init.Mechanism)
+		if authErr != nil {
+			return authErr
+		}
+		return fmt.Errorf("SASL authentication failed for mechanism %q", init.Mechanism)
 	}
 	return nil
 }
@@ -258,11 +391,24 @@ func splitNUL(b []byte) [][]byte {
 }
 
 func (c *conn) readLoop(out chan<- frames.Frame, errc chan<- error) {
+	var (
+		scratch      []byte
+		idle         = c.server.IdleTimeout
+		refresh      time.Duration
+		lastDeadline time.Time
+	)
+	if idle > 0 {
+		refresh = max(idle/4, time.Millisecond)
+	}
 	for {
-		if idle := c.server.IdleTimeout; idle > 0 {
-			c.nc.SetReadDeadline(time.Now().Add(2 * idle))
+		if idle > 0 {
+			now := time.Now()
+			if lastDeadline.IsZero() || now.Sub(lastDeadline) >= refresh {
+				c.nc.SetReadDeadline(now.Add(2 * idle))
+				lastDeadline = now
+			}
 		}
-		f, err := frames.ReadFrame(c.br, c.maxFrameIn)
+		f, err := frames.ReadFrameReuse(c.br, c.maxFrameIn, &scratch)
 		if err != nil {
 			errc <- err
 			return
@@ -273,66 +419,103 @@ func (c *conn) readLoop(out chan<- frames.Frame, errc chan<- error) {
 		select {
 		case out <- f:
 		case <-c.done:
+			f.Release()
 			return
 		}
 	}
 }
 
-// startHeartbeat sends empty frames often enough to satisfy the peer's
-// idle timeout. It returns a function that stops the heartbeat.
-func (c *conn) startHeartbeat() func() {
-	if c.remoteIdle <= 0 {
-		return func() {}
-	}
-	interval := c.remoteIdle / 2
-	t := time.NewTicker(interval)
-	stop := make(chan struct{})
-	go func() {
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				if time.Since(time.Unix(0, c.lastWrite.Load())) >= interval {
-					if err := c.writeFrame(frames.TypeAMQP, 0, nil, nil); err != nil {
-						return
-					}
-				}
-			case <-stop:
-				return
-			}
-		}
-	}()
-	return func() { close(stop) }
-}
-
 // run is the frame loop. It returns when the connection must close.
 func (c *conn) run(incoming <-chan frames.Frame, readErr <-chan error) error {
+	var (
+		hbCh       <-chan time.Time
+		hbInterval time.Duration
+	)
+	if c.remoteIdle > 0 {
+		hbInterval = max(c.remoteIdle/2, time.Millisecond)
+		t := time.NewTicker(hbInterval)
+		defer t.Stop()
+		hbCh = t.C
+		c.lastWrite = time.Now()
+	}
+
+	var reqBatch []func()
 	for {
 		select {
 		case f := <-incoming:
 			if err := c.handleFrame(f); err != nil {
-				var closeReq *closeRequested
-				if errors.As(err, &closeReq) {
-					return nil
-				}
-				c.closeWithError(asConnError(err))
-				return err
+				return c.finishRunError(err)
 			}
-		case fn := <-c.reqs:
-			fn()
+		case <-c.reqWake:
+			c.drainReqs(&reqBatch)
+		case <-hbCh:
+			if time.Since(c.lastWrite) >= hbInterval {
+				if err := c.writeFrame(frames.TypeAMQP, 0, nil, nil); err != nil {
+					return err
+				}
+			}
 		case err := <-readErr:
 			if errors.Is(err, frames.ErrFrameTooLarge) {
 				c.closeWithError(NewError(CondFramingError, err.Error()))
+				return err
 			}
-			return err
+			// Drain all frames readLoop already buffered before EOF/error so
+			// trailing messages, dispositions, or Close frames are never dropped.
+			for {
+				select {
+				case f := <-incoming:
+					if herr := c.handleFrame(f); herr != nil {
+						return c.finishRunError(herr)
+					}
+				default:
+					_ = c.flush()
+					return err
+				}
+			}
 		case <-c.stopCh:
-			c.stopMu.Lock()
-			e := c.stopErr
-			c.stopMu.Unlock()
-			c.closeWithError(e)
-			return nil
+			return c.handleStop()
+		}
+
+		// Coalesce immediately available incoming frames and posted work
+		// before issuing a single buffered flush syscall.
+		for range connMaxDrain {
+			select {
+			case f := <-incoming:
+				if err := c.handleFrame(f); err != nil {
+					return c.finishRunError(err)
+				}
+				continue
+			case <-c.reqWake:
+				c.drainReqs(&reqBatch)
+				continue
+			case <-c.stopCh:
+				return c.handleStop()
+			default:
+			}
+			break
+		}
+		if err := c.flush(); err != nil {
+			return err
 		}
 	}
+}
+
+func (c *conn) handleStop() error {
+	c.stopMu.Lock()
+	e := c.stopErr
+	c.stopMu.Unlock()
+	c.closeWithError(e)
+	return nil
+}
+
+func (c *conn) finishRunError(err error) error {
+	var closeReq *closeRequested
+	if errors.As(err, &closeReq) {
+		_ = c.flush()
+		return nil
+	}
+	c.closeWithError(asConnError(err))
+	return err
 }
 
 // closeRequested signals that the peer closed the connection cleanly.
@@ -360,6 +543,10 @@ func asConnError(err error) *frames.Error {
 func (c *conn) closeWithError(e *frames.Error) {
 	if err := c.writeFrame(frames.TypeAMQP, 0, &frames.Close{Error: e}, nil); err != nil {
 		c.log.Debug("writing close", "err", err)
+		return
+	}
+	if err := c.flush(); err != nil {
+		c.log.Debug("flushing close", "err", err)
 	}
 }
 
@@ -373,6 +560,7 @@ func (c *conn) teardown() {
 }
 
 func (c *conn) handleFrame(f frames.Frame) error {
+	defer f.Release()
 	if c.log.Enabled(c.ctx, slog.LevelDebug-4) {
 		c.log.Log(c.ctx, slog.LevelDebug-4, "amqp recv", "channel", f.Channel, "frame", fmt.Sprintf("%+v", f.Body))
 	}
@@ -386,7 +574,7 @@ func (c *conn) handleFrame(f frames.Frame) error {
 		if b.Error != nil {
 			c.log.Debug("peer closed connection with error", "err", b.Error)
 		}
-		c.writeFrame(frames.TypeAMQP, 0, &frames.Close{}, nil)
+		_ = c.writeFrame(frames.TypeAMQP, 0, &frames.Close{}, nil)
 		return &closeRequested{}
 	case *frames.Open:
 		return &connError{NewError(CondIllegalState, "duplicate open")}
@@ -395,7 +583,7 @@ func (c *conn) handleFrame(f frames.Frame) error {
 	if !ok {
 		return &connError{NewError(CondIllegalState, fmt.Sprintf("frame %T on unattached channel %d", f.Body, f.Channel))}
 	}
-	if err := s.handleFrame(f.Body); err != nil {
+	if err := s.handleFrame(&f); err != nil {
 		var se *sessionError
 		if errors.As(err, &se) {
 			return c.endSession(s, se.err)
@@ -448,24 +636,37 @@ func (c *conn) endSession(s *Session, err *frames.Error) error {
 	return c.writeFrame(frames.TypeAMQP, s.outChannel, &frames.End{Error: err}, nil)
 }
 
-func (c *conn) write(b []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_, err := c.nc.Write(b)
-	c.lastWrite.Store(time.Now().UnixNano())
+func (c *conn) writeRaw(b []byte) error {
+	_, err := c.bw.Write(b)
 	return err
 }
 
-// writeFrame encodes and writes one frame. A nil body writes an empty frame.
-func (c *conn) writeFrame(typ uint8, channel uint16, body frames.Body, payload []byte) error {
-	buf, err := frames.AppendFrame(nil, typ, channel, body, payload)
-	if err != nil {
-		return err
+func (c *conn) flush() error {
+	if c.bw.Buffered() == 0 {
+		return nil
 	}
+	err := c.bw.Flush()
+	if c.remoteIdle > 0 {
+		c.lastWrite = time.Now()
+	}
+	return err
+}
+
+// writeFrame encodes and writes one frame into the buffered writer without
+// copying payload. A nil body writes an empty heartbeat frame.
+func (c *conn) writeFrame(typ uint8, channel uint16, body frames.Body, payload []byte) error {
 	if c.log.Enabled(c.ctx, slog.LevelDebug-4) && body != nil {
 		c.log.Log(c.ctx, slog.LevelDebug-4, "amqp send", "channel", channel, "frame", fmt.Sprintf("%+v", body))
 	}
-	return c.write(buf)
+	var err error
+	c.writeScratch, err = frames.WriteFrame(c.bw, c.writeScratch, typ, channel, body, payload)
+	return err
+}
+
+// writeEncodedFrame2 writes a pre-encoded performative followed by two payload
+// slices directly to the buffered writer without copying them together.
+func (c *conn) writeEncodedFrame2(typ uint8, channel uint16, perf, payload, tail []byte) error {
+	return frames.WriteEncodedFrame2(c.bw, typ, channel, perf, payload, tail)
 }
 
 type connDataKey struct{}
@@ -490,4 +691,19 @@ func ConnHostname(ctx context.Context) string {
 		}
 	}
 	return ""
+}
+
+type saslIdentityKey struct{}
+
+// SASLIdentity returns the identity authenticated by SASL PLAIN on the
+// connection (either the value returned by Server.AuthenticatePlain, or the
+// authcid string when AuthenticatePlain is nil). Returns nil if SASL PLAIN
+// was not used.
+func SASLIdentity(ctx context.Context) any {
+	if data := ConnData(ctx); data != nil {
+		if id, ok := data.Load(saslIdentityKey{}); ok {
+			return id
+		}
+	}
+	return nil
 }

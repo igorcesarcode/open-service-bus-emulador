@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/encoding"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/frames"
@@ -99,14 +100,21 @@ func (r *ReceiverLink) Source() *frames.Source { return r.remote.Source }
 // Target returns the peer's target terminus.
 func (r *ReceiverLink) Target() *frames.Target { return r.remote.Target }
 
+const maxReceiverBatch = 64
+
 // start launches the goroutine that hands deliveries to the handler.
 func (r *ReceiverLink) start() {
 	r.deliveries = make(chan *Delivery, r.maxCredit)
+	if bh, ok := r.handler.(BatchMessageHandler); ok {
+		go r.runBatch(bh)
+		return
+	}
 	go func() {
 		for {
 			select {
 			case d := <-r.deliveries:
 				state := r.handler.HandleMessage(r.ctx, d)
+				d.Release()
 				if state == nil {
 					state = &frames.Accepted{}
 				}
@@ -116,6 +124,37 @@ func (r *ReceiverLink) start() {
 			}
 		}
 	}()
+}
+
+func (r *ReceiverLink) runBatch(bh BatchMessageHandler) {
+	limit := min(maxReceiverBatch, int(r.maxCredit))
+	if limit < 1 {
+		limit = 1
+	}
+	for {
+		var first *Delivery
+		select {
+		case first = <-r.deliveries:
+		case <-r.ctx.Done():
+			return
+		}
+		ds := make([]*Delivery, 1, min(limit, len(r.deliveries)+1))
+		ds[0] = first
+		for len(ds) < limit {
+			select {
+			case next := <-r.deliveries:
+				ds = append(ds, next)
+			default:
+				goto process
+			}
+		}
+	process:
+		states := bh.HandleMessages(r.ctx, ds)
+		for _, d := range ds {
+			d.Release()
+		}
+		r.session.conn.post(func() { r.completeBatch(ds, states) })
+	}
 }
 
 // grantCredit tops up the peer's credit so that outstanding plus credit
@@ -142,7 +181,7 @@ func (r *ReceiverLink) sendFlow() error {
 	}, nil)
 }
 
-func (r *ReceiverLink) handleTransfer(t *frames.Transfer) error {
+func (r *ReceiverLink) handleTransfer(t *frames.Transfer, f *frames.Frame) error {
 	if r.partial == nil {
 		if r.peerCredit == 0 {
 			return r.session.detachLink(r, NewError(CondTransferLimitExceeded, "transfer without credit"))
@@ -158,23 +197,64 @@ func (r *ReceiverLink) handleTransfer(t *frames.Transfer) error {
 	}
 	d := r.partial
 	if t.Aborted {
+		d.Release()
 		r.partial = nil
 		return nil
 	}
 	d.Settled = d.Settled || t.Settled
 	if !d.oversized {
-		if d.Payload == nil && !t.More {
-			// The whole delivery is in this frame, whose buffer nothing
-			// else uses: keep the slice instead of copying it.
-			d.Payload = t.Payload
+		limit := r.maxMessageSize()
+		if d.Payload == nil {
+			if limit > 0 && uint64(len(t.Payload)) > limit {
+				d.oversized = true
+				d.Payload = nil
+			} else if !t.More {
+				// Single-frame delivery: adopt the frame's buffer (and pool
+				// ownership, if any) directly with zero copy.
+				d.Payload = t.Payload
+				if f != nil {
+					d.pooled = f.TakePooled()
+				}
+			} else {
+				// Multi-frame delivery: assemble into a pooled buffer pre-sized
+				// to 2x the first chunk so 2-frame messages assemble without
+				// reallocation and without over-allocating for small messages.
+				preCap := len(t.Payload) * 2
+				if limit > 0 && uint64(preCap) > limit {
+					preCap = int(limit)
+				}
+				if preCap < len(t.Payload) {
+					preCap = len(t.Payload)
+				}
+				buf, pb := frames.GetBuffer(preCap)
+				buf = append(buf, t.Payload...)
+				d.Payload = buf
+				d.pooled = pb
+			}
 		} else {
-			d.Payload = append(d.Payload, t.Payload...)
-		}
-		if limit := r.maxMessageSize(); limit > 0 && uint64(len(d.Payload)) > limit {
-			// The rest of the delivery is read and dropped; the delivery is
-			// rejected once complete, and the link stays usable.
-			d.oversized = true
-			d.Payload = nil
+			need := len(d.Payload) + len(t.Payload)
+			if limit > 0 && uint64(need) > limit {
+				// The rest of the delivery is read and dropped; the delivery is
+				// rejected once complete, and the link stays usable.
+				d.Release()
+				d.oversized = true
+				d.Payload = nil
+			} else if need <= cap(d.Payload) {
+				d.Payload = append(d.Payload, t.Payload...)
+			} else {
+				newCap := max(need, cap(d.Payload)*2)
+				if limit > 0 && uint64(newCap) > limit {
+					newCap = int(limit)
+				}
+				next, pb := frames.GetBuffer(newCap)
+				next = append(next, d.Payload...)
+				next = append(next, t.Payload...)
+				oldTag := d.Tag
+				d.Release()
+				d.Tag = oldTag
+				d.Payload = next
+				d.pooled = pb
+			}
 		}
 	}
 	if t.More {
@@ -199,6 +279,9 @@ func (r *ReceiverLink) handleTransfer(t *frames.Transfer) error {
 // frame loop.
 func (r *ReceiverLink) complete(d *Delivery, state frames.DeliveryState) {
 	s := r.session
+	if s.conn.sessionsOut[s.outChannel] != s {
+		return
+	}
 	if _, attached := s.linksOut[r.handle]; !attached || s.linksOut[r.handle] != linkEndpoint(r) {
 		return
 	}
@@ -210,6 +293,67 @@ func (r *ReceiverLink) complete(d *Delivery, state frames.DeliveryState) {
 			First:   d.ID,
 			Settled: settled,
 			State:   state,
+		}, nil); err != nil {
+			s.conn.shutdown(NewError(CondInternalError, err.Error()))
+			return
+		}
+	}
+	if r.peerCredit <= r.maxCredit/2 {
+		if err := r.grantCredit(); err != nil {
+			s.conn.shutdown(NewError(CondInternalError, err.Error()))
+		}
+	}
+}
+
+// completeBatch reports outcomes for a batch of deliveries in strict delivery
+// order, coalescing contiguous identical simple outcomes into ranged
+// Disposition frames and replenishing credit once. Runs on the frame loop.
+func (r *ReceiverLink) completeBatch(ds []*Delivery, states []frames.DeliveryState) {
+	s := r.session
+	if s.conn.sessionsOut[s.outChannel] != s {
+		return
+	}
+	if _, attached := s.linksOut[r.handle]; !attached || s.linksOut[r.handle] != linkEndpoint(r) {
+		return
+	}
+	r.outstanding -= uint32(len(ds))
+	settled := r.remote.ReceiverSettle() == frames.ReceiverSettleModeFirst
+
+	stateAt := func(i int) frames.DeliveryState {
+		if i < len(states) && states[i] != nil {
+			return states[i]
+		}
+		return &frames.Accepted{}
+	}
+
+	for i := 0; i < len(ds); {
+		if ds[i].Settled {
+			i++
+			continue
+		}
+		first := ds[i].ID
+		last := first
+		st := stateAt(i)
+		if isSimpleCoalesceableState(st) {
+			j := i + 1
+			for j < len(ds) && !ds[j].Settled && ds[j].ID == last+1 && sameSimpleState(st, stateAt(j)) {
+				last = ds[j].ID
+				j++
+			}
+			i = j
+		} else {
+			i++
+		}
+		var lastPtr *uint32
+		if last != first {
+			lastPtr = &last
+		}
+		if err := s.write(&frames.Disposition{
+			Role:    frames.RoleReceiver,
+			First:   first,
+			Last:    lastPtr,
+			Settled: settled,
+			State:   st,
 		}, nil); err != nil {
 			s.conn.shutdown(NewError(CondInternalError, err.Error()))
 			return
@@ -235,6 +379,13 @@ type SenderLink struct {
 	// message is queued.
 	ManualDrain bool
 
+	// OnSettleBatch, when set during AttachSender, receives batched terminal
+	// peer dispositions for deliveries sent on this link (replacing the
+	// per-delivery SendOptions.OnSettle callback). It runs on the frame loop
+	// and must not block; handlers should enqueue events onto a worker
+	// channel and answer unsettled ones via ReplyDispositions.
+	OnSettleBatch func(events []SettlementEvent)
+
 	// Flow control state, owned by the frame loop.
 	credit        uint32
 	deliveryCount uint32
@@ -244,16 +395,73 @@ type SenderLink struct {
 	// attachPending is set while the handler has not completed the attach.
 	attachPending bool
 
+	// Atomic snapshot updated on the frame loop before signalFlow, packing
+	// available credit in the low 32 bits and drain in bit 32 so Credit()
+	// reads a consistent (credit, drain) pair without a frame-loop roundtrip.
+	flowStateAtomic atomic.Uint64
+	detachedAtomic  atomic.Bool
+
 	flowMu      sync.Mutex
 	flowChanged chan struct{}
 }
 
+type batchResult struct {
+	sent int
+	err  error
+}
+
+type sendBatchState struct {
+	remaining int
+	sent      int
+	done      chan batchResult
+	finished  bool
+}
+
 // outgoing is a message waiting for credit or for its outcome.
 type outgoing struct {
+	link     *SenderLink
 	payload  []byte
+	tail     []byte
 	opts     SendOptions
 	done     chan error
+	batch    *sendBatchState
 	onSettle SettleFunc
+
+	// Multi-frame continuation state, owned by the frame loop.
+	started    bool
+	aborted    bool
+	offset     int
+	deliveryID uint32
+	tag        []byte
+	settled    bool
+}
+
+// clearWireRefs releases payload and completion references once o has been
+// written to the wire so unsettledOut does not pin message buffers in memory.
+func (o *outgoing) clearWireRefs() {
+	o.payload = nil
+	o.tail = nil
+	o.done = nil
+	o.batch = nil
+	o.opts = SendOptions{}
+}
+
+func (o *outgoing) finish(err error) {
+	if o.batch != nil {
+		bs := o.batch
+		if err == nil {
+			bs.sent++
+		}
+		bs.remaining--
+		if !bs.finished && (err != nil || bs.remaining == 0) {
+			bs.finished = true
+			bs.done <- batchResult{sent: bs.sent, err: err}
+		}
+		return
+	}
+	if o.done != nil {
+		o.done <- err
+	}
 }
 
 // SettleFunc receives the outcome the peer reported for an unsettled
@@ -290,35 +498,149 @@ func (l *SenderLink) Address() string {
 // modify it, for example to report the value of a filter.
 func (l *SenderLink) Source() *frames.Source { return l.source }
 
-// Target returns the peer's target terminus.
+// Target returns the peer's target terminus (including any server-assigned
+// dynamic address).
 func (l *SenderLink) Target() *frames.Target { return l.target }
+
+// ReplyDispositions sends final settled dispositions for unsettled events
+// received by OnSettleBatch, coalescing contiguous identical simple outcomes.
+func (l *SenderLink) ReplyDispositions(replies []SettlementReply) {
+	l.session.ReplyDispositions(replies)
+}
+
+func (l *SenderLink) syncFlowAtomics() {
+	var avail uint32
+	if q := uint32(len(l.pending)); l.credit > q {
+		avail = l.credit - q
+	}
+	state := uint64(avail)
+	if l.drain {
+		state |= 1 << 32
+	}
+	l.flowStateAtomic.Store(state)
+}
 
 // Send transfers an encoded message to the peer. It blocks until the peer
 // grants credit and the transfer is written, ctx is done or the link
 // detaches. Send does not wait for the delivery outcome.
 func (l *SenderLink) Send(ctx context.Context, payload []byte, opts SendOptions) error {
-	o := &outgoing{payload: payload, opts: opts, done: make(chan error, 1), onSettle: opts.OnSettle}
+	done := make(chan error, 1)
+	o := &outgoing{link: l, payload: payload, opts: opts, done: done, onSettle: opts.OnSettle}
 	if !l.session.conn.post(func() { l.enqueue(o) }) {
 		return ErrConnClosed
 	}
 	select {
-	case err := <-o.done:
+	case err := <-done:
 		return err
+	case <-l.session.conn.done:
+		select {
+		case err := <-done:
+			return err
+		default:
+			return ErrConnClosed
+		}
 	case <-ctx.Done():
 		// Withdraw the message unless it was written in the meantime.
 		if !l.session.conn.post(func() { l.withdraw(o, ctx.Err()) }) {
-			return ErrConnClosed
+			select {
+			case err := <-done:
+				return err
+			default:
+				return ErrConnClosed
+			}
 		}
-		return <-o.done
+		select {
+		case err := <-done:
+			return err
+		case <-l.session.conn.done:
+			select {
+			case err := <-done:
+				return err
+			default:
+				return ErrConnClosed
+			}
+		}
+	}
+}
+
+// SendBatch transfers a slice of encoded messages in one frame-loop turn and
+// one coalesced socket flush. It returns how many messages were completely
+// written before returning (on error or cancellation, messages[sent:] were
+// not delivered to the peer).
+func (l *SenderLink) SendBatch(ctx context.Context, msgs []OutboundMessage) (int, error) {
+	if len(msgs) == 0 {
+		return 0, nil
+	}
+	bs := &sendBatchState{
+		remaining: len(msgs),
+		done:      make(chan batchResult, 1),
+	}
+	items := make([]*outgoing, len(msgs))
+	for i, m := range msgs {
+		items[i] = &outgoing{
+			link:     l,
+			payload:  m.Payload,
+			tail:     m.Tail,
+			opts:     m.Opts,
+			batch:    bs,
+			onSettle: m.Opts.OnSettle,
+		}
+	}
+	if !l.session.conn.post(func() { l.enqueueBatch(items) }) {
+		return 0, ErrConnClosed
+	}
+	select {
+	case res := <-bs.done:
+		return res.sent, res.err
+	case <-l.session.conn.done:
+		select {
+		case res := <-bs.done:
+			return res.sent, res.err
+		default:
+			return 0, ErrConnClosed
+		}
+	case <-ctx.Done():
+		if !l.session.conn.post(func() { l.withdrawBatch(items, bs, ctx.Err()) }) {
+			select {
+			case res := <-bs.done:
+				return res.sent, res.err
+			default:
+				return 0, ErrConnClosed
+			}
+		}
+		select {
+		case res := <-bs.done:
+			return res.sent, res.err
+		case <-l.session.conn.done:
+			select {
+			case res := <-bs.done:
+				return res.sent, res.err
+			default:
+				return 0, ErrConnClosed
+			}
+		}
 	}
 }
 
 func (l *SenderLink) enqueue(o *outgoing) {
 	if l.ctx.Err() != nil {
-		o.done <- ErrLinkDetached
+		o.finish(ErrLinkDetached)
 		return
 	}
 	l.pending = append(l.pending, o)
+	l.syncFlowAtomics()
+	if err := l.flush(); err != nil {
+		l.session.conn.shutdown(NewError(CondInternalError, err.Error()))
+	}
+}
+
+func (l *SenderLink) enqueueBatch(items []*outgoing) {
+	if l.ctx.Err() != nil {
+		items[0].finish(ErrLinkDetached)
+		return
+	}
+	l.pending = append(l.pending, items...)
+	l.syncFlowAtomics()
 	if err := l.flush(); err != nil {
 		l.session.conn.shutdown(NewError(CondInternalError, err.Error()))
 	}
@@ -327,18 +649,60 @@ func (l *SenderLink) enqueue(o *outgoing) {
 func (l *SenderLink) withdraw(o *outgoing, err error) {
 	for i, p := range l.pending {
 		if p == o {
-			l.pending = append(l.pending[:i], l.pending[i+1:]...)
-			o.done <- err
+			if o.started {
+				// Delivery already started on the wire: mark aborted so next
+				// flush sends an AMQP abort transfer, and unblock Send now.
+				o.aborted = true
+				o.finish(err)
+				return
+			}
+			copy(l.pending[i:], l.pending[i+1:])
+			l.pending[len(l.pending)-1] = nil
+			l.pending = l.pending[:len(l.pending)-1]
+			l.syncFlowAtomics()
+			o.finish(err)
 			return
 		}
 	}
 }
 
+func (l *SenderLink) withdrawBatch(items []*outgoing, bs *sendBatchState, err error) {
+	if bs.finished {
+		return
+	}
+	set := make(map[*outgoing]struct{}, len(items))
+	for _, it := range items {
+		set[it] = struct{}{}
+	}
+	dst := l.pending[:0]
+	for _, p := range l.pending {
+		if _, match := set[p]; match {
+			if p.started {
+				p.aborted = true
+				dst = append(dst, p)
+			}
+			continue
+		}
+		dst = append(dst, p)
+	}
+	for i := len(dst); i < len(l.pending); i++ {
+		l.pending[i] = nil
+	}
+	l.pending = dst
+	l.syncFlowAtomics()
+	bs.finished = true
+	bs.done <- batchResult{sent: bs.sent, err: err}
+}
+
 func (l *SenderLink) failPending(err error) {
-	for _, o := range l.pending {
-		o.done <- err
+	for i, o := range l.pending {
+		if !o.aborted {
+			o.finish(err)
+		}
+		l.pending[i] = nil
 	}
 	l.pending = nil
+	l.syncFlowAtomics()
 }
 
 func (l *SenderLink) handleFlow(f *frames.Flow) error {
@@ -349,9 +713,10 @@ func (l *SenderLink) handleFlow(f *frames.Flow) error {
 		count = *f.DeliveryCount
 	}
 	if f.LinkCredit != nil {
-		l.credit = count + *f.LinkCredit - l.deliveryCount
+		l.credit = remainingCredit(count, *f.LinkCredit, l.deliveryCount)
 	}
 	l.drain = f.Drain
+	l.syncFlowAtomics()
 	l.signalFlow()
 	if err := l.flush(); err != nil {
 		return err
@@ -399,7 +764,12 @@ func (l *SenderLink) CompleteAttach(err error) error {
 	}) {
 		return ErrConnClosed
 	}
-	return <-errc
+	select {
+	case err := <-errc:
+		return err
+	case <-l.session.conn.done:
+		return ErrConnClosed
+	}
 }
 
 // Detach closes the link from the server side, reporting err to the peer.
@@ -422,7 +792,12 @@ func (l *SenderLink) Detach(err *frames.Error) error {
 	}) {
 		return ErrConnClosed
 	}
-	return <-errc
+	select {
+	case err := <-errc:
+		return err
+	case <-l.session.conn.done:
+		return ErrConnClosed
+	}
 }
 
 // FlowChanged returns a channel that is closed the next time the peer
@@ -438,29 +813,17 @@ func (l *SenderLink) FlowChanged() <-chan struct{} {
 }
 
 // Credit returns the credit available for messages not yet queued by Send
-// and whether the peer requested a drain.
+// and whether the peer requested a drain. Reads lock-free atomics without a
+// frame-loop roundtrip.
 func (l *SenderLink) Credit() (credit uint32, drain bool, err error) {
-	type result struct {
-		credit uint32
-		drain  bool
-		err    error
-	}
-	ch := make(chan result, 1)
-	if !l.session.conn.post(func() {
-		if l.ctx.Err() != nil {
-			ch <- result{err: ErrLinkDetached}
-			return
-		}
-		avail := uint32(0)
-		if q := uint32(len(l.pending)); l.credit > q {
-			avail = l.credit - q
-		}
-		ch <- result{credit: avail, drain: l.drain}
-	}) {
+	if l.session.conn.closed.Load() {
 		return 0, false, ErrConnClosed
 	}
-	r := <-ch
-	return r.credit, r.drain, r.err
+	if l.detachedAtomic.Load() || l.ctx.Err() != nil {
+		return 0, false, ErrLinkDetached
+	}
+	state := l.flowStateAtomic.Load()
+	return uint32(state), (state & (1 << 32)) != 0, nil
 }
 
 // CompleteDrain ends a pending drain request once every queued message was
@@ -477,7 +840,12 @@ func (l *SenderLink) CompleteDrain() error {
 	}) {
 		return ErrConnClosed
 	}
-	return <-errc
+	select {
+	case err := <-errc:
+		return err
+	case <-l.session.conn.done:
+		return ErrConnClosed
+	}
 }
 
 // finishDrain consumes the remaining credit and tells the receiver the
@@ -487,6 +855,7 @@ func (l *SenderLink) finishDrain() error {
 	l.credit = 0
 	err := l.sendFlow()
 	l.drain = false
+	l.syncFlowAtomics()
 	return err
 }
 
@@ -516,7 +885,7 @@ func (l *SenderLink) flush() error {
 	if l.ctx.Err() != nil || l.attachPending {
 		return nil
 	}
-	for len(l.pending) > 0 && l.credit > 0 {
+	for len(l.pending) > 0 && (l.credit > 0 || l.pending[0].aborted) {
 		o := l.pending[0]
 		sent, err := l.transfer(o)
 		if err != nil {
@@ -525,78 +894,198 @@ func (l *SenderLink) flush() error {
 		if !sent {
 			break
 		}
+		l.pending[0] = nil
 		l.pending = l.pending[1:]
+		if len(l.pending) == 0 {
+			l.pending = l.pending[:0]
+		}
 	}
+	l.syncFlowAtomics()
 	if l.drain && len(l.pending) == 0 && !l.ManualDrain {
 		return l.finishDrain()
 	}
 	return nil
 }
 
-// transfer writes o as one or more transfer frames. It reports false when
-// the session window is too small to start the delivery.
+// sliceTwo returns the sub-range [off : off+n] across the logical
+// concatenation of a followed by b without allocating.
+func sliceTwo(a, b []byte, off, n int) ([]byte, []byte) {
+	if n <= 0 {
+		return nil, nil
+	}
+	la := len(a)
+	if off >= la {
+		start := off - la
+		return b[start : start+n], nil
+	}
+	if off+n <= la {
+		return a[off : off+n], nil
+	}
+	first := a[off:]
+	return first, b[:n-len(first)]
+}
+
+// transfer writes o as one or more transfer frames while strictly respecting
+// the peer's session incoming window (AMQP 1.0 §2.5.6). It reports false when
+// the session window runs out before the delivery finishes; subsequent calls
+// resume from o.offset.
 func (l *SenderLink) transfer(o *outgoing) (bool, error) {
 	s := l.session
 	c := s.conn
 
-	settled := o.opts.Settled || l.remote.SenderSettle() == frames.SenderSettleModeSettled
-	tag := o.opts.Tag
-	if len(tag) == 0 {
-		tag = binary.BigEndian.AppendUint64(nil, l.nextTag)
-		l.nextTag++
-	}
-	deliveryID := s.nextDeliveryID
-	format := o.opts.MessageFormat
-
-	first := &frames.Transfer{
-		Handle:        l.handle,
-		DeliveryID:    &deliveryID,
-		DeliveryTag:   tag,
-		MessageFormat: &format,
-		Settled:       settled,
-		More:          true,
-	}
-	overhead, err := frames.PerformativeSize(first)
-	if err != nil {
-		return false, err
-	}
-	chunk := int(min(c.maxFrameOut, 1<<24)) - frames.HeaderSize - overhead
-	if chunk <= 0 {
-		return false, fmt.Errorf("max-frame-size %d too small for transfer", c.maxFrameOut)
-	}
-	nframes := max(1, (len(o.payload)+chunk-1)/chunk)
-	if uint32(nframes) > s.remoteIncomingWindow && s.remoteIncomingWindow < s.maxRemoteWindow {
-		return false, nil
-	}
 	if s.remoteIncomingWindow == 0 {
 		return false, nil
 	}
+	if o.started && o.aborted {
+		if err := s.write(&frames.Transfer{Handle: l.handle, Aborted: true, Settled: true}, nil); err != nil {
+			return false, err
+		}
+		o.clearWireRefs()
+		s.nextOutgoingID++
+		s.remoteIncomingWindow--
+		return true, nil
+	}
 
-	s.nextDeliveryID++
-	payload := o.payload
-	t := first
-	for {
-		n := min(chunk, len(payload))
-		t.More = n < len(payload)
-		if err := s.write(t, payload[:n]); err != nil {
+	maxFrame := int(min(c.maxFrameOut, 1<<24))
+	totalLen := len(o.payload) + len(o.tail)
+
+	if !o.started {
+		settled := o.opts.Settled || l.remote.SenderSettle() == frames.SenderSettleModeSettled
+		tag := o.opts.Tag
+		if len(tag) == 0 {
+			tag = binary.BigEndian.AppendUint64(nil, l.nextTag)
+			l.nextTag++
+		}
+		deliveryID := s.nextDeliveryID
+		format := o.opts.MessageFormat
+		o.deliveryID = deliveryID
+		o.tag = tag
+		o.settled = settled
+
+		// Fast path: single-frame delivery encoded once directly into scratch.
+		if totalLen <= maxFrame-frames.HeaderSize-64 {
+			first := &frames.Transfer{
+				Handle:        l.handle,
+				DeliveryID:    &deliveryID,
+				DeliveryTag:   tag,
+				MessageFormat: &format,
+				Settled:       settled,
+			}
+			perf, err := frames.EncodeBody(c.writeScratch, first)
+			if err != nil {
+				return false, err
+			}
+			c.writeScratch = perf
+			if frames.HeaderSize+len(perf)+totalLen <= maxFrame {
+				if err := c.writeEncodedFrame2(frames.TypeAMQP, s.outChannel, perf, o.payload, o.tail); err != nil {
+					return false, err
+				}
+				s.nextDeliveryID++
+				s.nextOutgoingID++
+				s.remoteIncomingWindow--
+				l.credit--
+				l.deliveryCount++
+				o.finish(nil)
+				o.clearWireRefs()
+				if !settled {
+					s.unsettledOut[deliveryID] = o
+				}
+				return true, nil
+			}
+		}
+
+		// Multi-frame or large-header path.
+		first := &frames.Transfer{
+			Handle:        l.handle,
+			DeliveryID:    &deliveryID,
+			DeliveryTag:   tag,
+			MessageFormat: &format,
+			Settled:       settled,
+			More:          true,
+		}
+		perf, err := frames.EncodeBody(c.writeScratch, first)
+		if err != nil {
+			return false, err
+		}
+		c.writeScratch = perf
+		chunk := maxFrame - frames.HeaderSize - len(perf)
+		if chunk <= 0 {
+			return false, fmt.Errorf("max-frame-size %d too small for transfer", c.maxFrameOut)
+		}
+		if totalLen <= chunk {
+			first.More = false
+			perf, err = frames.EncodeBody(c.writeScratch, first)
+			if err != nil {
+				return false, err
+			}
+			c.writeScratch = perf
+			if err := c.writeEncodedFrame2(frames.TypeAMQP, s.outChannel, perf, o.payload, o.tail); err != nil {
+				return false, err
+			}
+			s.nextDeliveryID++
+			s.nextOutgoingID++
+			s.remoteIncomingWindow--
+			l.credit--
+			l.deliveryCount++
+			o.finish(nil)
+			o.clearWireRefs()
+			if !settled {
+				s.unsettledOut[deliveryID] = o
+			}
+			return true, nil
+		}
+
+		s.nextDeliveryID++
+		o.started = true
+		o.offset = chunk
+		p1, p2 := sliceTwo(o.payload, o.tail, 0, chunk)
+		if err := c.writeEncodedFrame2(frames.TypeAMQP, s.outChannel, perf, p1, p2); err != nil {
 			return false, err
 		}
 		s.nextOutgoingID++
-		if s.remoteIncomingWindow > 0 {
-			s.remoteIncomingWindow--
+		s.remoteIncomingWindow--
+	}
+
+	// Continuation frames while session window permits.
+	for o.offset < totalLen {
+		if s.remoteIncomingWindow == 0 {
+			return false, nil
 		}
-		payload = payload[n:]
-		if !t.More {
-			break
+		ct := &frames.Transfer{Handle: l.handle, More: true}
+		perf, err := frames.EncodeBody(c.writeScratch, ct)
+		if err != nil {
+			return false, err
 		}
-		t = &frames.Transfer{Handle: l.handle}
+		c.writeScratch = perf
+		chunk := maxFrame - frames.HeaderSize - len(perf)
+		if chunk <= 0 {
+			return false, fmt.Errorf("max-frame-size %d too small for transfer", c.maxFrameOut)
+		}
+		rem := totalLen - o.offset
+		n := min(chunk, rem)
+		if n == rem {
+			ct.More = false
+			perf, err = frames.EncodeBody(c.writeScratch, ct)
+			if err != nil {
+				return false, err
+			}
+			c.writeScratch = perf
+		}
+		p1, p2 := sliceTwo(o.payload, o.tail, o.offset, n)
+		if err := c.writeEncodedFrame2(frames.TypeAMQP, s.outChannel, perf, p1, p2); err != nil {
+			return false, err
+		}
+		o.offset += n
+		s.nextOutgoingID++
+		s.remoteIncomingWindow--
 	}
 
 	l.credit--
 	l.deliveryCount++
-	if !settled {
-		s.unsettledOut[deliveryID] = o
+	o.finish(nil)
+	o.clearWireRefs()
+	if !o.settled {
+		s.unsettledOut[o.deliveryID] = o
 	}
-	o.done <- nil
 	return true, nil
 }

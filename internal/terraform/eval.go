@@ -17,9 +17,13 @@ import (
 	"github.com/zclconf/go-cty/cty/gocty"
 )
 
+// maxExpansionCount bounds the number of instances count or for_each can produce.
+const maxExpansionCount = 10000
+
 // module is one Terraform module: the .tf files of a directory.
 type module struct {
-	dir string
+	dir     string
+	rootDir string
 	// path is the module address, such as "module.bus", or "" for the root.
 	path      string
 	variables map[string]*variable
@@ -112,6 +116,9 @@ func parseModule(dir, path string, files []string) (*module, error) {
 func (m *module) addBlock(b *hclsyntax.Block) error {
 	switch b.Type {
 	case "variable":
+		if len(b.Labels) != 1 {
+			return fmt.Errorf("variable block requires 1 label, got %d", len(b.Labels))
+		}
 		v := &variable{block: b, typ: cty.DynamicPseudoType, value: cty.DynamicVal}
 		if attr, ok := b.Body.Attributes["type"]; ok {
 			typ, defaults, diags := typeexpr.TypeConstraintWithDefaults(attr.Expr)
@@ -127,8 +134,14 @@ func (m *module) addBlock(b *hclsyntax.Block) error {
 			m.localVals[name] = cty.DynamicVal
 		}
 	case "resource":
+		if len(b.Labels) != 2 {
+			return fmt.Errorf("resource block requires 2 labels, got %d", len(b.Labels))
+		}
 		m.resources = append(m.resources, &resource{typ: b.Labels[0], name: b.Labels[1], block: b})
 	case "module":
+		if len(b.Labels) != 1 {
+			return fmt.Errorf("module block requires 1 label, got %d", len(b.Labels))
+		}
 		m.modules = append(m.modules, b)
 	}
 	// terraform, provider, data, output and other blocks do not declare
@@ -258,6 +271,9 @@ func (m *module) knownCount() int {
 		}
 	}
 	for _, r := range m.resources {
+		if r.expanded {
+			n++
+		}
 		for _, in := range r.instances {
 			for _, v := range in.attrs {
 				if v.IsWhollyKnown() {
@@ -282,15 +298,20 @@ func (m *module) context() *hcl.EvalContext {
 		}
 		byType[r.typ][r.name] = r.ctyValue()
 	}
-	abs, _ := filepath.Abs(m.dir)
+	absMod, _ := filepath.Abs(m.dir)
+	rootDir := m.rootDir
+	if rootDir == "" {
+		rootDir = m.dir
+	}
+	absRoot, _ := filepath.Abs(rootDir)
 	ctx := &hcl.EvalContext{
 		Variables: map[string]cty.Value{
 			"var":   cty.ObjectVal(vars),
 			"local": cty.ObjectVal(m.localVals),
 			"path": cty.ObjectVal(map[string]cty.Value{
-				"module": cty.StringVal(abs),
-				"root":   cty.StringVal(abs),
-				"cwd":    cty.StringVal(abs),
+				"module": cty.StringVal(absMod),
+				"root":   cty.StringVal(absRoot),
+				"cwd":    cty.StringVal(absRoot),
 			}),
 			"terraform": cty.ObjectVal(map[string]cty.Value{"workspace": cty.StringVal("default")}),
 			// Data sources and module outputs are not read.
@@ -357,6 +378,9 @@ func expansionKeys(body *hclsyntax.Body, ctx *hcl.EvalContext) (keys []expansion
 		switch {
 		case v.Type().IsSetType():
 			for it := v.ElementIterator(); it.Next(); {
+				if len(keys) >= maxExpansionCount {
+					return nil, false, false, diagf(attr.SrcRange, "for_each exceeds maximum of %d instances", maxExpansionCount)
+				}
 				_, e := it.Element()
 				if e.Type() != cty.String {
 					return nil, false, false, diagf(attr.SrcRange, "for_each over a set needs strings")
@@ -365,6 +389,9 @@ func expansionKeys(body *hclsyntax.Body, ctx *hcl.EvalContext) (keys []expansion
 			}
 		case v.Type().IsMapType() || v.Type().IsObjectType():
 			for it := v.ElementIterator(); it.Next(); {
+				if len(keys) >= maxExpansionCount {
+					return nil, false, false, diagf(attr.SrcRange, "for_each exceeds maximum of %d instances", maxExpansionCount)
+				}
 				k, e := it.Element()
 				keys = append(keys, expansionKey{k, e})
 			}
@@ -382,7 +409,13 @@ func expansionKeys(body *hclsyntax.Body, ctx *hcl.EvalContext) (keys []expansion
 		if err := gocty.FromCtyValue(v, &n); err != nil {
 			return nil, false, false, diagf(attr.SrcRange, "count: %v", err)
 		}
-		keys = []expansionKey{}
+		if n < 0 {
+			return nil, false, false, diagf(attr.SrcRange, "count must not be negative, got %d", n)
+		}
+		if n > maxExpansionCount {
+			return nil, false, false, diagf(attr.SrcRange, "count %d exceeds maximum %d", n, maxExpansionCount)
+		}
+		keys = make([]expansionKey, 0, n)
 		for i := range n {
 			keys = append(keys, expansionKey{key: cty.NumberIntVal(int64(i))})
 		}
@@ -524,13 +557,19 @@ func diagf(rng hcl.Range, format string, args ...any) hcl.Diagnostics {
 
 // tfFiles lists the .tf and .tf.json files of dir.
 func tfFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
 	var files []string
-	for _, pattern := range []string{"*.tf", "*.tf.json"} {
-		m, err := filepath.Glob(filepath.Join(dir, pattern))
-		if err != nil {
-			return nil, err
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
 		}
-		files = append(files, m...)
+		name := e.Name()
+		if strings.HasSuffix(name, ".tf") || strings.HasSuffix(name, ".tf.json") {
+			files = append(files, filepath.Join(dir, name))
+		}
 	}
 	return files, nil
 }

@@ -105,6 +105,25 @@ func (p *parser) parsePredicate() (node, error) {
 		if err := p.expectOp("("); err != nil {
 			return nil, err
 		}
+		if t := p.peek(); t.kind == tokIdent &&
+			(strings.EqualFold(t.text, "property") || strings.EqualFold(t.text, "p")) &&
+			p.toks[p.i+1].kind == tokOp && p.toks[p.i+1].text == "(" {
+			fn, err := p.parseFunction()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectOp(")"); err != nil {
+				return nil, err
+			}
+			pfn := fn.(*propertyFuncNode)
+			if lit, ok := pfn.arg.(*literal); ok {
+				if s, ok := lit.v.(string); ok {
+					scope, name := splitScope(s)
+					return &existsNode{prop: newPropRef(scope, name)}, nil
+				}
+			}
+			return &existsDynamicNode{arg: pfn.arg}, nil
+		}
 		prop, err := p.parseProperty()
 		if err != nil {
 			return nil, err
@@ -169,7 +188,7 @@ func (p *parser) parsePredicate() (node, error) {
 		if err := p.expectOp(")"); err != nil {
 			return nil, err
 		}
-		var n node = &inNode{x: l, items: items}
+		var n node = newInNode(l, items)
 		if not {
 			n = &notNode{n}
 		}
@@ -185,7 +204,7 @@ func (p *parser) parsePredicate() (node, error) {
 				return nil, err
 			}
 		}
-		var n node = &likeNode{x: l, pattern: pattern, escape: escape}
+		var n node = newLikeNode(l, pattern, escape)
 		if not {
 			n = &notNode{n}
 		}
@@ -292,7 +311,7 @@ func (p *parser) parsePrimary() (node, error) {
 		}
 	case tokParam:
 		p.next()
-		return &paramNode{name: t.text}, nil
+		return newParamNode(t.text), nil
 	case tokIdent:
 		if p.toks[p.i+1].kind == tokOp && p.toks[p.i+1].text == "(" {
 			return p.parseFunction()
@@ -342,25 +361,25 @@ func (p *parser) parseProperty() (*propRef, error) {
 			name = n.raw
 		}
 		if scope == "sys" {
-			return &propRef{scope: System, name: name}, nil
+			return newPropRef(System, name), nil
 		}
-		return &propRef{scope: User, name: name}, nil
+		return newPropRef(User, name), nil
 	}
-	return &propRef{scope: User, name: t.text}, nil
+	return newPropRef(User, t.text), nil
 }
 
 // SQLFilter is a parsed SQL filter expression.
 type SQLFilter struct {
-	expr   node
-	text   string
-	params Values
+	expr       node
+	text       string
+	normParams map[string]any
 }
 
 // WithParameters returns a copy of f that resolves @name references to
 // params.
 func (f *SQLFilter) WithParameters(params Values) *SQLFilter {
 	c := *f
-	c.params = params
+	c.normParams = normalizeParams(params)
 	return &c
 }
 
@@ -392,7 +411,10 @@ func (f *SQLFilter) String() string { return f.text }
 // Match evaluates the filter against m. It returns an *EvalError when the
 // expression cannot be evaluated, such as for an unknown system property.
 func (f *SQLFilter) Match(m Message) (bool, error) {
-	v, err := f.expr.eval(&paramMessage{Message: m, params: f.params})
+	if len(f.normParams) > 0 {
+		m = &paramMessage{Message: m, params: f.normParams}
+	}
+	v, err := f.expr.eval(m)
 	if err != nil {
 		return false, err
 	}

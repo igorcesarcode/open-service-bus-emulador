@@ -41,7 +41,7 @@ templ ExplorerPage(l Layout, e Explorer) {
 }
 
 templ ExplorerBody(e Explorer) {
-	<form id="ex" onsubmit="return false">
+	<form id="ex">
 		<input type="hidden" name="path" value={ e.Path }/>
 		<input type="hidden" name="queue" value={ e.Queue }/>
 		<input type="hidden" name="next" value={ fmt.Sprint(e.Next) }/>
@@ -58,7 +58,7 @@ templ ExplorerBody(e Explorer) {
 		</div>
 		<div class="tabs" role="tablist">
 			for _, t := range e.Tabs {
-				<button type="button" role="tab" class={ "tab", templ.KV("on", t.Active) } hx-get="/$portal/explorer/view" hx-include="#ex" hx-vals={ fmt.Sprintf(`{"queue": %q, "op": "start"}`, t.Key) } hx-target="#explorer">{ t.Label } ({ fmt.Sprint(t.Count) })</button>
+				<button type="button" role="tab" class={ "tab", templ.KV("on", t.Active) } hx-get="/$portal/explorer/view" hx-include="#ex" hx-vals={ hxVals("queue", t.Key, "op", "start") } hx-target="#explorer">{ t.Label } ({ fmt.Sprint(t.Count) })</button>
 			}
 		</div>
 		if e.Mode == "peek" {
@@ -77,6 +77,9 @@ templ ExplorerBody(e Explorer) {
 		} else {
 			<div class="toolbar">
 				<label>Count <input class="narrow" name="count" value={ fmt.Sprint(e.Count) } inputmode="numeric"/></label>
+				if e.RequiresSession && e.Queue == "active" {
+					<label>Session ID <input name="sessionId" value={ e.SessionID } placeholder="Session ID"/></label>
+				}
 				<select name="settle" aria-label="Receive mode">
 					<option value="peeklock">Peek-lock</option>
 					<option value="delete">Receive and delete</option>
@@ -118,28 +121,26 @@ templ ExplorerBody(e Explorer) {
 				</thead>
 				<tbody>
 					for _, r := range e.Rows {
-						<tr class={ templ.KV("sel", r.Seq == e.Selected) } hx-get="/$portal/explorer/detail" hx-vals={ fmt.Sprintf(`{"seq": %d}`, r.Seq) } hx-include="#ex" hx-target="#detail" hx-trigger="click[event.target.tagName!='INPUT']">
-							<td>
-								if e.Mode == "receive" {
-									<input type="checkbox" name="token" value={ r.LockToken } aria-label="Select"/>
-									<input type="hidden" name="held" value={ r.Held }/>
-								} else {
-									<input type="checkbox" name="seq" value={ fmt.Sprint(r.Seq) } aria-label="Select"/>
-								}
-							</td>
-							<td class="num">{ fmt.Sprint(r.Seq) }</td>
-							<td class="mono">{ r.MessageID }</td>
-							<td class="time">{ r.Enqueued }</td>
-							<td class="num">{ fmt.Sprint(r.DeliveryCount) }</td>
-							<td>{ r.State }</td>
-							<td class="num">{ r.BodySize }</td>
-							<td>{ r.Subject }</td>
-							<td class="text">{ r.Text }</td>
-							<td>{ r.SessionID }</td>
-							if e.Mode == "receive" {
-								<td class="time">{ r.LockedUntil }</td>
-							}
-						</tr>
+						if r.Deleted {
+							<tr>
+								<td></td>
+								@messageRowCells(e, r)
+							</tr>
+						} else {
+							<tr class={ templ.KV("sel", r.Seq == e.Selected) } hx-get="/$portal/explorer/detail" hx-vals={ hxVals("seq", r.Seq) } hx-include="#ex" hx-target="#detail" hx-trigger="click[event.target.tagName!='INPUT']">
+								<td>
+									if e.Mode == "receive" {
+										if r.LockToken != "" {
+											<input type="checkbox" name="token" value={ r.LockToken } aria-label="Select"/>
+											<input type="hidden" name="held" value={ r.Held }/>
+										}
+									} else {
+										<input type="checkbox" name="seq" value={ fmt.Sprint(r.Seq) } aria-label="Select"/>
+									}
+								</td>
+								@messageRowCells(e, r)
+							</tr>
+						}
 					}
 					if len(e.Rows) == 0 {
 						<tr class="empty"><td colspan="11">No messages.</td></tr>
@@ -148,6 +149,21 @@ templ ExplorerBody(e Explorer) {
 			</table>
 		</div>
 	</form>
+}
+
+templ messageRowCells(e Explorer, r MessageRow) {
+	<td class="num">{ fmt.Sprint(r.Seq) }</td>
+	<td class="mono">{ r.MessageID }</td>
+	<td class="time">{ r.Enqueued }</td>
+	<td class="num">{ fmt.Sprint(r.DeliveryCount) }</td>
+	<td>{ r.State }</td>
+	<td class="num">{ r.BodySize }</td>
+	<td>{ r.Subject }</td>
+	<td class="text">{ r.Text }</td>
+	<td>{ r.SessionID }</td>
+	if e.Mode == "receive" {
+		<td class="time">{ r.LockedUntil }</td>
+	}
 }
 
 templ DetailPanel(d MessageDetail) {

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -77,6 +78,9 @@ func (s *Server) registerEntityTools() {
 					}
 					v, err := s.entityView(ctx, n, e, false)
 					if err != nil {
+						if errors.Is(err, broker.ErrEntityNotFound) {
+							continue
+						}
 						return nil, err
 					}
 					out = append(out, v)
@@ -190,6 +194,14 @@ func (s *Server) create(ctx context.Context, ns string, kind broker.EntityKind, 
 		_, err = b.CreateSubscription(ctx, topic, name, props)
 	}
 	if err != nil {
+		if ifNotExists && errors.Is(err, broker.ErrEntityExists) {
+			if e, fetchErr := b.Entity(path); fetchErr == nil {
+				if e.Kind != kind {
+					return nil, fmt.Errorf("%s already exists as a %s", name, e.Kind)
+				}
+				return s.entityView(ctx, n, e, true)
+			}
+		}
 		return nil, err
 	}
 	e, err := b.Entity(path)

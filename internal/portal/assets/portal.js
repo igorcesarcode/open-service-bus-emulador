@@ -90,6 +90,14 @@ document.addEventListener("click", (ev) => {
   }
 });
 
+// Allow HTMX 2.x to swap HTTP 422 validation error fragments into the target.
+document.addEventListener("htmx:beforeSwap", (ev) => {
+  if (ev.detail.xhr && ev.detail.xhr.status === 422) {
+    ev.detail.shouldSwap = true;
+    ev.detail.isError = false;
+  }
+});
+
 // Radio pills outside a refreshed fragment keep their highlight in sync.
 document.addEventListener("change", (ev) => {
   const t = ev.target;

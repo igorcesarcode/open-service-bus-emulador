@@ -36,9 +36,9 @@ without it and logs `level=WARN unsupported=<id>`; the portal lists them under
 - **Geo-Replication** copies by replaying statements to a second SQLite store;
   the regions are labels. **Geo-DR** aliases and failover are emulated at the
   naming level.
-- **Sequence numbers** carry no partition id.
 - **Partitioning** is emulated with the number of partitions in `-partitions`
-  (the size quota is `MaxSizeInMegabytes` times that).
+  (the size quota is `MaxSizeInMegabytes` times that, and sequence numbers carry
+  the 16-bit partition id in their high bits, as in Service Bus).
 - **Throughput, throttling and quotas** of the real service (messaging units,
   connection limits, 429 responses) are not modeled.
 - **Metrics** are the emulator's own time series, not Azure Monitor.

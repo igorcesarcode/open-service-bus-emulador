@@ -114,10 +114,10 @@ func setField(f reflect.Value, val any) error {
 		f.SetString(s)
 	case f.Kind() == reflect.Int32 || f.Kind() == reflect.Int64:
 		n, ok := val.(float64)
-		if !ok || n != math.Trunc(n) {
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) {
 			return fmt.Errorf("want a whole number, got %v", val)
 		}
-		if f.OverflowInt(int64(n)) {
+		if n < -math.Ldexp(1, 63) || n >= math.Ldexp(1, 63) || f.OverflowInt(int64(n)) {
 			return fmt.Errorf("%v is out of range", val)
 		}
 		f.SetInt(int64(n))
@@ -133,7 +133,14 @@ func durationOf(val any) (time.Duration, error) {
 	case string:
 		return duration.Parse(v)
 	case float64:
-		return time.Duration(v * float64(time.Second)), nil
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return 0, fmt.Errorf("duration must be a non-negative finite number of seconds, got %v", val)
+		}
+		ns := v * float64(time.Second)
+		if ns >= math.Ldexp(1, 63) {
+			return 0, fmt.Errorf("duration %v is out of range", val)
+		}
+		return time.Duration(ns), nil
 	}
 	return 0, fmt.Errorf("want an ISO 8601 duration such as PT30S, or seconds, got %v", val)
 }

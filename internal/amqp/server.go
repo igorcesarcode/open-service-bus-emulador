@@ -40,6 +40,11 @@ type Server struct {
 	IdleTimeout time.Duration
 	// ReceiverCredit is the link credit granted to peers that send messages.
 	ReceiverCredit uint32
+	// AuthenticatePlain, if set, validates SASL PLAIN credentials during
+	// the SASL handshake. Returning a non-nil error rejects the connection
+	// with SASLCodeAuth. A non-nil returned identity is stored on the
+	// connection context and retrieved with SASLIdentity.
+	AuthenticatePlain func(ctx context.Context, authzid, authcid, password string) (any, error)
 	// Logger receives connection diagnostics. Nil disables logging.
 	Logger *slog.Logger
 

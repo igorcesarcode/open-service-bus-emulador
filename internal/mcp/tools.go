@@ -35,10 +35,10 @@ var (
 )
 
 type tool struct {
-	name, title, desc string
-	acc               access
-	schema            map[string]any
-	run               func(ctx context.Context, raw json.RawMessage) (any, error)
+	name, desc string
+	acc        access
+	schema     map[string]any
+	run        func(ctx context.Context, raw json.RawMessage) (any, error)
 }
 
 // Common is embedded in the input of every tool that works on a namespace.

@@ -15,7 +15,10 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/metric"
+
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqpsb"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/auth"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/portal"
@@ -189,6 +192,8 @@ type Server struct {
 	closing   bool
 	err       error
 	started   time.Time
+
+	gaugeRegs []metric.Registration
 }
 
 // New opens the stores, creates the declared entities and prepares the
@@ -227,11 +232,12 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 	s := &Server{started: time.Now(), opts: opts, dev: dev, entra: entra, namespaces: map[string]*Namespace{}}
 	s.router = &router{s: s}
 	s.amqp = &amqp.Server{
-		Handler:        s.router,
-		MaxMessageSize: opts.MaxMessageSize,
-		OnConnect:      s.router.connected,
-		OnDisconnect:   s.router.disconnected,
-		Logger:         logger,
+		Handler:           s.router,
+		MaxMessageSize:    opts.MaxMessageSize,
+		OnConnect:         s.router.connected,
+		OnDisconnect:      s.router.disconnected,
+		AuthenticatePlain: s.authenticatePlain,
+		Logger:            logger,
 	}
 	declared := []NamespaceOptions{{
 		Name: opts.Namespace, Queues: opts.Queues, Topics: opts.Topics, Policies: opts.Policies,
@@ -294,9 +300,6 @@ func (s *Server) Start() error {
 	if s.opts.Addr == "" && s.opts.AMQPAddr == "" && s.opts.HTTPAddr == "" {
 		return errors.New("server: no address to listen on")
 	}
-	if telemetry.Enabled() {
-		s.registerGauges()
-	}
 	cert := s.opts.TLSCertificate
 	if cert == nil {
 		c, err := selfSignedCertificate(s.opts.TLSHosts)
@@ -327,6 +330,9 @@ func (s *Server) Start() error {
 			return fmt.Errorf("server: listen on %s: %w", l.addr, err)
 		}
 		*l.ln = ln
+	}
+	if telemetry.Enabled() {
+		s.registerGauges()
 	}
 
 	s.httpLn = newConnListener(s.HTTPAddr())
@@ -444,11 +450,27 @@ func (s *Server) handshake(c net.Conn) (net.Conn, protocol, error) {
 	return c, proto, err
 }
 
+// authenticatePlain validates SASL PLAIN credentials against namespace SAS
+// policies when authentication is enabled, and preserves anonymous access
+// when auth is off.
+func (s *Server) authenticatePlain(ctx context.Context, _, authcid, password string) (any, error) {
+	if s.opts.Auth == auth.ModeNone {
+		return nil, nil
+	}
+	nss := s.Namespaces()
+	auths := make([]*auth.Authority, len(nss))
+	for i, ns := range nss {
+		auths[i] = ns.auth
+	}
+	return amqpsb.AuthenticatePlain(ctx, auths, authcid, password)
+}
+
 // httpHandler serves AMQP over WebSocket and hands every other request to
 // the namespace it is for.
 func (s *Server) httpHandler() http.Handler {
 	root := http.NewServeMux()
 	root.Handle(webSocketPath, http.HandlerFunc(s.serveWebSocket))
+	root.Handle(webSocketPath+"/{$}", http.HandlerFunc(s.serveWebSocket))
 	if s.dev != nil {
 		root.HandleFunc("GET /$auth/jwks.json", s.serveJWKS)
 		root.HandleFunc("POST /$auth/token", s.serveDevToken)
@@ -617,12 +639,17 @@ func (s *Server) Close() error {
 	err = errors.Join(err, s.amqp.Close())
 	s.serveWG.Wait()
 	s.connWG.Wait()
+	s.unregisterGauges()
 	s.mu.Lock()
 	s.stopGeo()
+	nss := make([]*Namespace, 0, len(s.namespaces))
 	for _, ns := range s.namespaces {
-		err = errors.Join(err, ns.close())
+		nss = append(nss, ns)
 	}
 	s.mu.Unlock()
+	for _, ns := range nss {
+		err = errors.Join(err, ns.close())
+	}
 	return errors.Join(err, s.err)
 }
 

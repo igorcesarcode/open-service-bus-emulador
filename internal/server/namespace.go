@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/admin"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp"
@@ -68,7 +69,9 @@ type Namespace struct {
 	dbPath string
 	opts   NamespaceOptions
 
-	geoRep *geoReplication
+	geoOpMu  sync.Mutex
+	geoRepMu sync.Mutex
+	geoRep   *geoReplication
 }
 
 func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath string) (*Namespace, error) {
@@ -87,7 +90,7 @@ func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath s
 		st.Close()
 		return nil, err
 	}
-	n.auth, err = auth.New(ctx, st, auth.Options{Mode: s.opts.Auth, DisableLocalAuth: no.DisableLocalAuth || s.opts.DisableLocalAuth, Entra: s.entra})
+	n.auth, err = auth.New(ctx, st, auth.Options{Mode: s.opts.Auth, DisableLocalAuth: no.DisableLocalAuth, Entra: s.entra})
 	if err != nil {
 		return fail(err)
 	}
@@ -117,6 +120,7 @@ func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath s
 		MaxBatchSize: s.opts.MaxMessageSize, Logger: s.logger(),
 	}
 	n.admin = admin.NewHandler(n.broker, s.logger())
+	n.admin.Namespace = n.name
 	n.admin.Auth = n.auth
 	if !s.opts.DisablePortal {
 		po := portal.Options{
@@ -142,9 +146,15 @@ func (s *Server) newNamespace(ctx context.Context, no NamespaceOptions, dbPath s
 
 func (n *Namespace) close() error {
 	var err error
-	if n.geoRep != nil {
-		err = n.geoRep.close()
+	n.geoOpMu.Lock()
+	n.geoRepMu.Lock()
+	g := n.geoRep
+	n.geoRep = nil
+	n.geoRepMu.Unlock()
+	if g != nil {
+		err = g.close()
 	}
+	n.geoOpMu.Unlock()
 	return errors.Join(err, n.broker.Close(), n.store.Get().Close())
 }
 
@@ -348,6 +358,11 @@ func (s *Server) Namespaces() []*Namespace {
 type router struct{ s *Server }
 
 func (r *router) target(ctx context.Context) *Namespace {
+	if data := amqp.ConnData(ctx); data != nil {
+		if v, ok := data.Load(connNamespaceKey{}); ok {
+			return v.(*Namespace)
+		}
+	}
 	return r.s.namespaceFor(amqp.ConnHostname(ctx))
 }
 
@@ -374,11 +389,6 @@ func (r *router) connected(ctx context.Context) {
 
 func (r *router) disconnected(ctx context.Context) {
 	ns := r.target(ctx)
-	if data := amqp.ConnData(ctx); data != nil {
-		if v, ok := data.Load(connNamespaceKey{}); ok {
-			ns = v.(*Namespace)
-		}
-	}
 	ns.broker.ConnectionClosed()
 	telemetry.AddUpDown(ctx, telemetry.Connections, -1, attribute.String("osb.namespace", ns.name))
 }

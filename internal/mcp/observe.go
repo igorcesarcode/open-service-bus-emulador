@@ -2,14 +2,22 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
+	"net"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/duration"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/metrics"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/server"
 )
+
+const maxActivityLimit = 1000
 
 type (
 	metricsIn struct {
@@ -57,7 +65,7 @@ func (s *Server) registerObserveTools() {
 			}
 			if a := em.HTTPAddr(); a != nil {
 				v["httpAddress"] = a.String()
-				v["httpConnectionString"] = em.HTTPConnectionString()
+				v["httpConnectionString"] = httpConnectionStringFor(em, n)
 			}
 			names := []string{}
 			for _, o := range em.Namespaces() {
@@ -134,6 +142,7 @@ func (s *Server) registerObserveTools() {
 			if q.Limit <= 0 {
 				q.Limit = 100
 			}
+			q.Limit = min(q.Limit, maxActivityLimit)
 			entries, err := n.Broker().Activity(ctx, q)
 			if err != nil {
 				return nil, err
@@ -155,8 +164,8 @@ func (s *Server) registerObserveTools() {
 				return nil, err
 			}
 			type row struct {
-				Path                                           string
-				Active, DeadLetter, Deferred, Scheduled, Bytes int64
+				Path                                                               string
+				Active, DeadLetter, TransferDeadLetter, Deferred, Scheduled, Bytes int64
 			}
 			var rows []row
 			var disabled []string
@@ -164,12 +173,20 @@ func (s *Server) registerObserveTools() {
 				for _, e := range n.Broker().Entities(kind, "") {
 					c, err := n.Broker().Counts(ctx, e.Path)
 					if err != nil {
+						if errors.Is(err, broker.ErrEntityNotFound) {
+							continue
+						}
 						return nil, err
 					}
-					rows = append(rows, row{e.DisplayPath(), c.Active, c.DeadLetter, c.Deferred, c.Scheduled, c.SizeBytes})
+					rows = append(rows, row{e.DisplayPath(), c.Active, c.DeadLetter, c.TransferDeadLetter, c.Deferred, c.Scheduled, c.SizeBytes})
 					if e.Properties.Status != broker.StatusActive {
 						disabled = append(disabled, fmt.Sprintf("%s (%s)", e.DisplayPath(), e.Properties.Status))
 					}
+				}
+			}
+			for _, e := range n.Broker().Entities(broker.KindTopic, "") {
+				if e.Properties.Status != broker.StatusActive {
+					disabled = append(disabled, fmt.Sprintf("%s (%s)", e.DisplayPath(), e.Properties.Status))
 				}
 			}
 			pick := func(keep func(row) bool, key func(row) int64) []any {
@@ -187,13 +204,14 @@ func (s *Server) registerObserveTools() {
 				for _, r := range sel {
 					out = append(out, map[string]any{
 						"path": r.Path, "active": r.Active, "deadLetter": r.DeadLetter,
-						"deferred": r.Deferred, "scheduled": r.Scheduled, "sizeBytes": r.Bytes,
+						"transferDeadLetter": r.TransferDeadLetter,
+						"deferred":           r.Deferred, "scheduled": r.Scheduled, "sizeBytes": r.Bytes,
 					})
 				}
 				return out
 			}
 			return map[string]any{
-				"withDeadLetters": pick(func(r row) bool { return r.DeadLetter > 0 }, func(r row) int64 { return r.DeadLetter }),
+				"withDeadLetters": pick(func(r row) bool { return r.DeadLetter+r.TransferDeadLetter > 0 }, func(r row) int64 { return r.DeadLetter + r.TransferDeadLetter }),
 				"withDeferred":    pick(func(r row) bool { return r.Deferred > 0 }, func(r row) int64 { return r.Deferred }),
 				"withScheduled":   pick(func(r row) bool { return r.Scheduled > 0 }, func(r row) int64 { return r.Scheduled }),
 				"biggestBacklogs": pick(func(r row) bool { return r.Active > 0 }, func(r row) int64 { return r.Active }),
@@ -202,18 +220,53 @@ func (s *Server) registerObserveTools() {
 		})
 }
 
+// httpConnectionStringFor returns the development HTTP connection string for
+// namespace n, using <name>.localhost for non-default namespaces.
+func httpConnectionStringFor(em *server.Server, n *server.Namespace) string {
+	addr := em.HTTPAddr()
+	if addr == nil {
+		return ""
+	}
+	isDefault := false
+	if nss := em.Namespaces(); len(nss) > 0 && nss[0] == n {
+		isDefault = true
+	}
+	host, port, err := net.SplitHostPort(addr.String())
+	if err == nil {
+		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+			host = "localhost"
+		}
+	}
+	var dial string
+	switch {
+	case err != nil && isDefault:
+		dial = addr.String()
+	case err != nil:
+		dial = strings.ToLower(n.Name()) + ".localhost"
+	case isDefault:
+		dial = net.JoinHostPort(host, port)
+	default:
+		dial = net.JoinHostPort(strings.ToLower(n.Name())+".localhost", port)
+	}
+	return fmt.Sprintf("Endpoint=sb://%s;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true", dial)
+}
+
 // durationArg reads an ISO 8601 duration or seconds; empty means def.
 func durationArg(d Duration, def time.Duration) (time.Duration, error) {
-	s := string(d)
+	s := strings.TrimSpace(string(d))
 	if s == "" {
 		return def, nil
 	}
-	if d, err := duration.Parse(s); err == nil {
-		return d, nil
+	if parsed, err := duration.Parse(s); err == nil {
+		return parsed, nil
 	}
-	var secs float64
-	if _, err := fmt.Sscanf(s, "%g", &secs); err == nil && secs > 0 {
-		return time.Duration(secs * float64(time.Second)), nil
+	secs, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 {
+		return 0, fmt.Errorf("want an ISO 8601 duration such as PT1H, or seconds, got %q", string(d))
 	}
-	return 0, fmt.Errorf("want an ISO 8601 duration such as PT1H, or seconds, got %q", s)
+	ns := secs * float64(time.Second)
+	if ns >= math.Ldexp(1, 63) {
+		return 0, fmt.Errorf("duration %q is out of range", string(d))
+	}
+	return time.Duration(ns), nil
 }

@@ -70,7 +70,7 @@ func lex(src string) ([]token, error) {
 				i++
 			}
 			out = append(out, token{kind: tokParam, text: string(rs[start:i]), pos: start})
-		case unicode.IsLetter(r):
+		case r == '_' || unicode.IsLetter(r):
 			for i < len(rs) && (rs[i] == '_' || unicode.IsLetter(rs[i]) || unicode.IsDigit(rs[i])) {
 				i++
 			}

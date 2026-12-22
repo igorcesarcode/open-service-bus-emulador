@@ -162,10 +162,13 @@ func (s *Server) registerAdminTools() {
 			}
 			rights, err := auth.ParseRights(in.Rights)
 			if err != nil {
+				n.Broker().Record(ctx, "CreatePolicy", policyEntity(in.Scope, in.Name), err, "")
 				return nil, err
 			}
 			p := auth.Policy{Scope: in.Scope, Name: in.Name, Rights: rights, PrimaryKey: in.PrimaryKey, SecondaryKey: in.SecondaryKey}
-			if err := n.Authority().SavePolicy(ctx, p); err != nil {
+			err = n.Authority().SavePolicy(ctx, p)
+			n.Broker().Record(ctx, "CreatePolicy", policyEntity(in.Scope, in.Name), err, "")
+			if err != nil {
 				return nil, err
 			}
 			saved, _ := n.Authority().Policy(in.Scope, in.Name)
@@ -177,7 +180,9 @@ func (s *Server) registerAdminTools() {
 			if err != nil {
 				return nil, err
 			}
-			if err := n.Authority().DeletePolicy(ctx, in.Scope, in.Name); err != nil {
+			err = n.Authority().DeletePolicy(ctx, in.Scope, in.Name)
+			n.Broker().Record(ctx, "DeletePolicy", policyEntity(in.Scope, in.Name), err, "")
+			if err != nil {
 				return nil, err
 			}
 			return map[string]any{"deleted": in.Name}, nil
@@ -196,6 +201,9 @@ func (s *Server) registerAdminTools() {
 			if err != nil {
 				return nil, fmt.Errorf("ttl: %w", err)
 			}
+			if ttl <= 0 {
+				return nil, fmt.Errorf("ttl: must be positive")
+			}
 			key := p.PrimaryKey
 			if in.Key == "secondary" {
 				key = p.SecondaryKey
@@ -212,6 +220,9 @@ func (s *Server) registerAdminTools() {
 			ttl, err := durationArg(in.TTL, time.Hour)
 			if err != nil {
 				return nil, fmt.Errorf("ttl: %w", err)
+			}
+			if ttl <= 0 {
+				return nil, fmt.Errorf("ttl: must be positive")
 			}
 			tok, exp, err := d.Token(in.Principal, ttl)
 			if err != nil {
@@ -310,6 +321,13 @@ func geoAliases(em *server.Server) []any {
 		out = append(out, v)
 	}
 	return out
+}
+
+func policyEntity(scope, name string) string {
+	if scope == "" {
+		return "policies/" + name
+	}
+	return scope + "/policies/" + name
 }
 
 func policyView(p auth.Policy) map[string]any {

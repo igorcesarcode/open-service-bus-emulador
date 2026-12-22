@@ -416,3 +416,441 @@ func TestTransactionBodies(t *testing.T) {
 		t.Error("a string body was accepted")
 	}
 }
+
+func TestSymbolicMessageSectionDescriptors(t *testing.T) {
+	// Build a message where EVERY section uses its AMQP 1.0 Part 3 symbolic
+	// descriptor instead of numeric ulong codes.
+	buildSymbolic := func(bodySection encoding.Described) []byte {
+		var w encoding.Writer
+		sections := []encoding.Described{
+			{Descriptor: encoding.Symbol("amqp:header:list"), Value: []any{true, uint8(4), uint32(5000), false, uint32(2)}},
+			{Descriptor: encoding.Symbol("amqp:delivery-annotations:map"), Value: encoding.Map{{Key: encoding.Symbol("x-da"), Value: "d1"}}},
+			{Descriptor: encoding.Symbol("amqp:message-annotations:map"), Value: encoding.Map{{Key: encoding.Symbol("x-ma"), Value: int64(7)}}},
+			{Descriptor: encoding.Symbol("amqp:properties:list"), Value: []any{"mid-1", nil, "dest", "subj"}},
+			{Descriptor: encoding.Symbol("amqp:application-properties:map"), Value: encoding.Map{{Key: "k", Value: "v"}}},
+			bodySection,
+			{Descriptor: encoding.Symbol("amqp:footer:map"), Value: encoding.Map{{Key: encoding.Symbol("sig"), Value: "ok"}}},
+		}
+		for _, s := range sections {
+			if err := w.Write(s); err != nil {
+				t.Fatalf("Write(%v) error: %v", s.Descriptor, err)
+			}
+		}
+		return w.Bytes()
+	}
+
+	t.Run("data body", func(t *testing.T) {
+		raw := buildSymbolic(encoding.Described{Descriptor: encoding.Symbol("amqp:data:binary"), Value: []byte("hello")})
+		msg, err := UnmarshalMessage(raw)
+		if err != nil {
+			t.Fatalf("UnmarshalMessage() error: %v", err)
+		}
+		if msg.Header == nil || !msg.Header.Durable || msg.Header.DeliveryCount != 2 {
+			t.Fatalf("Header = %+v", msg.Header)
+		}
+		if v, _ := msg.DeliveryAnnotations.Get(encoding.Symbol("x-da")); v != "d1" {
+			t.Fatalf("DeliveryAnnotations x-da = %v", v)
+		}
+		if v, _ := msg.MessageAnnotations.Get(encoding.Symbol("x-ma")); v != int64(7) {
+			t.Fatalf("MessageAnnotations x-ma = %v", v)
+		}
+		if msg.Properties == nil || msg.Properties.MessageID != "mid-1" || msg.Properties.To != "dest" || msg.Properties.Subject != "subj" {
+			t.Fatalf("Properties = %+v", msg.Properties)
+		}
+		if v, _ := msg.ApplicationProperties.Get("k"); v != "v" {
+			t.Fatalf("ApplicationProperties k = %v", v)
+		}
+		if len(msg.Data) != 1 || string(msg.Data[0]) != "hello" {
+			t.Fatalf("Data = %q", msg.Data)
+		}
+		if v, _ := msg.Footer.Get(encoding.Symbol("sig")); v != "ok" {
+			t.Fatalf("Footer sig = %v", v)
+		}
+
+		// DecodeEnvelope, InspectIncoming, RewriteHeaderAnnotations must all
+		// recognize symbolic descriptors too.
+		env, err := DecodeEnvelope(raw)
+		if err != nil {
+			t.Fatalf("DecodeEnvelope() error: %v", err)
+		}
+		if env.Properties.MessageID != "mid-1" || len(env.ApplicationProperties) != 1 {
+			t.Fatalf("DecodeEnvelope() = %+v", env)
+		}
+
+		info, err := InspectIncoming(raw, true)
+		if err != nil {
+			t.Fatalf("InspectIncoming() error: %v", err)
+		}
+		if info.Properties.MessageID != "mid-1" || len(info.ApplicationProperties) != 1 {
+			t.Fatalf("InspectIncoming() = %+v", info)
+		}
+
+		rewritten, err := RewriteHeaderAnnotations(raw, func(h *Header, da, ma *encoding.Map) bool {
+			h.DeliveryCount = 5
+			da.Set(encoding.Symbol("x-opt-lock-token"), encoding.UUID{9})
+			return true
+		})
+		if err != nil {
+			t.Fatalf("RewriteHeaderAnnotations() error: %v", err)
+		}
+		msg2, err := UnmarshalMessage(rewritten)
+		if err != nil {
+			t.Fatalf("UnmarshalMessage(rewritten) error: %v", err)
+		}
+		if msg2.Header.DeliveryCount != 5 || len(msg2.DeliveryAnnotations) != 2 || string(msg2.Data[0]) != "hello" {
+			t.Fatalf("rewritten msg = %+v", msg2)
+		}
+	})
+
+	t.Run("sequence body", func(t *testing.T) {
+		raw := buildSymbolic(encoding.Described{Descriptor: encoding.Symbol("amqp:amqp-sequence:list"), Value: []any{int32(1), "two"}})
+		msg, err := UnmarshalMessage(raw)
+		if err != nil {
+			t.Fatalf("UnmarshalMessage(sequence) error: %v", err)
+		}
+		if diff := cmp.Diff([][]any{{int32(1), "two"}}, msg.Sequence); diff != "" {
+			t.Fatalf("Sequence mismatch:\n%s", diff)
+		}
+	})
+
+	t.Run("value body", func(t *testing.T) {
+		raw := buildSymbolic(encoding.Described{Descriptor: encoding.Symbol("amqp:amqp-value:*"), Value: "val"})
+		msg, err := UnmarshalMessage(raw)
+		if err != nil {
+			t.Fatalf("UnmarshalMessage(value) error: %v", err)
+		}
+		if !msg.HasValue || msg.Value != "val" {
+			t.Fatalf("Value = %v (HasValue=%v)", msg.Value, msg.HasValue)
+		}
+	})
+}
+
+func TestRewriteHeaderAnnotations(t *testing.T) {
+	orig := &Message{
+		Header:              &Header{Durable: true, DeliveryCount: 1},
+		DeliveryAnnotations: encoding.Map{{Key: encoding.Symbol("x-user-da"), Value: "keep-me"}},
+		MessageAnnotations:  encoding.Map{{Key: encoding.Symbol("x-sender"), Value: "s"}},
+		Properties:          &Properties{MessageID: "id-1", Subject: ""},
+		ApplicationProperties: encoding.Map{
+			{Key: "env", Value: "prod"},
+		},
+		Data:   [][]byte{bytes.Repeat([]byte("payload"), 64)},
+		Footer: encoding.Map{{Key: encoding.Symbol("f"), Value: true}},
+	}
+	raw, err := MarshalMessage(orig)
+	if err != nil {
+		t.Fatalf("MarshalMessage() error: %v", err)
+	}
+
+	// Returning false from edit must return the original slice unchanged.
+	unchanged, err := RewriteHeaderAnnotations(raw, func(h *Header, da, ma *encoding.Map) bool {
+		return false
+	})
+	if err != nil {
+		t.Fatalf("RewriteHeaderAnnotations(no-op) error: %v", err)
+	}
+	if &unchanged[0] != &raw[0] || len(unchanged) != len(raw) {
+		t.Errorf("no-op RewriteHeaderAnnotations allocated a new slice")
+	}
+
+	// Modifying Header, DeliveryAnnotations, and MessageAnnotations preserves
+	// existing user DeliveryAnnotations AND keeps Properties+AppProps+Data+Footer byte-for-byte.
+	propsBytes, err := sectionBytes(raw, codeProperties)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := encoding.UUID{1, 2, 3, 4}
+	rewritten, err := RewriteHeaderAnnotations(raw, func(h *Header, da, ma *encoding.Map) bool {
+		h.DeliveryCount = 4
+		da.Set(encoding.Symbol("x-opt-lock-token"), lock)
+		ma.Set(encoding.Symbol("x-opt-sequence-number"), int64(99))
+		return true
+	})
+	if err != nil {
+		t.Fatalf("RewriteHeaderAnnotations() error: %v", err)
+	}
+	if !bytes.Contains(rewritten, propsBytes) {
+		t.Errorf("properties bytes were not preserved verbatim")
+	}
+	m, err := UnmarshalMessage(rewritten)
+	if err != nil {
+		t.Fatalf("UnmarshalMessage() error: %v", err)
+	}
+	if m.Header.DeliveryCount != 4 || !m.Header.Durable {
+		t.Errorf("Header = %+v", m.Header)
+	}
+	if v, _ := m.DeliveryAnnotations.Get(encoding.Symbol("x-user-da")); v != "keep-me" {
+		t.Errorf("user delivery annotation lost: %v", m.DeliveryAnnotations)
+	}
+	if v, _ := m.DeliveryAnnotations.Get(encoding.Symbol("x-opt-lock-token")); v != lock {
+		t.Errorf("lock token = %v, want %v", v, lock)
+	}
+	if v, _ := m.MessageAnnotations.Get(encoding.Symbol("x-sender")); v != "s" {
+		t.Errorf("sender annotation lost")
+	}
+	if v, _ := m.MessageAnnotations.Get(encoding.Symbol("x-opt-sequence-number")); v != int64(99) {
+		t.Errorf("sequence number = %v", v)
+	}
+	if diff := cmp.Diff(orig.Data, m.Data); diff != "" {
+		t.Errorf("body mismatch:\n%s", diff)
+	}
+	if diff := cmp.Diff(orig.Footer, m.Footer); diff != "" {
+		t.Errorf("footer mismatch:\n%s", diff)
+	}
+
+	// Body-only message (no header/annotations/properties).
+	bodyOnly, err := MarshalMessage(&Message{Data: [][]byte{[]byte("bare")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := RewriteHeaderAnnotations(bodyOnly, func(h *Header, da, ma *encoding.Map) bool {
+		h.DeliveryCount = 1
+		ma.Set(encoding.Symbol("x-opt-sequence-number"), int64(1))
+		return true
+	})
+	if err != nil {
+		t.Fatalf("RewriteHeaderAnnotations(bodyOnly) error: %v", err)
+	}
+	m2, err := UnmarshalMessage(out)
+	if err != nil {
+		t.Fatalf("UnmarshalMessage(bodyOnly) error: %v", err)
+	}
+	if m2.Header.DeliveryCount != 1 || string(m2.Data[0]) != "bare" {
+		t.Errorf("bodyOnly rewritten = %+v", m2)
+	}
+}
+
+func TestInspectIncomingAndSpliceMessageID(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  *Message
+	}{
+		{"properties without id", &Message{
+			Header:                &Header{Durable: true},
+			DeliveryAnnotations:   encoding.Map{{Key: encoding.Symbol("x-da"), Value: "skip"}},
+			MessageAnnotations:    encoding.Map{{Key: encoding.Symbol("x-ma"), Value: int64(1)}},
+			Properties:            &Properties{To: "q", Subject: "s"},
+			ApplicationProperties: encoding.Map{{Key: "k", Value: "v"}},
+			Data:                  [][]byte{[]byte("body1")},
+		}},
+		{"no properties with app props", &Message{
+			MessageAnnotations:    encoding.Map{{Key: encoding.Symbol("x-ma"), Value: "m"}},
+			ApplicationProperties: encoding.Map{{Key: "k", Value: "v"}},
+			Data:                  [][]byte{[]byte("body2")},
+		}},
+		{"body only", &Message{
+			Data: [][]byte{[]byte("body3")},
+		}},
+		{"existing message id", &Message{
+			Properties:            &Properties{MessageID: "already"},
+			ApplicationProperties: encoding.Map{{Key: "a", Value: int32(5)}},
+			Data:                  [][]byte{[]byte("body4")},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := MarshalMessage(tc.msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Without needAppProps, ApplicationProperties must not be decoded.
+			infoNoApp, err := InspectIncoming(raw, false)
+			if err != nil {
+				t.Fatalf("InspectIncoming(false) error: %v", err)
+			}
+			if len(infoNoApp.ApplicationProperties) != 0 {
+				t.Errorf("InspectIncoming(false) unexpectedly decoded ApplicationProperties: %v", infoNoApp.ApplicationProperties)
+			}
+
+			// With needAppProps, ApplicationProperties matches original.
+			info, err := InspectIncoming(raw, true)
+			if err != nil {
+				t.Fatalf("InspectIncoming(true) error: %v", err)
+			}
+			if diff := cmp.Diff(tc.msg.ApplicationProperties, info.ApplicationProperties, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("ApplicationProperties mismatch:\n%s", diff)
+			}
+
+			spliced, err := infoNoApp.SpliceMessageID(raw, "gen-123")
+			if err != nil {
+				t.Fatalf("SpliceMessageID() error: %v", err)
+			}
+			m, err := UnmarshalMessage(spliced)
+			if err != nil {
+				t.Fatalf("UnmarshalMessage(spliced) error: %v", err)
+			}
+			if m.Properties == nil || m.Properties.MessageID != "gen-123" {
+				t.Errorf("MessageID = %+v, want gen-123", m.Properties)
+			}
+			if diff := cmp.Diff(tc.msg.Data, m.Data); diff != "" {
+				t.Errorf("Data changed:\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.msg.ApplicationProperties, m.ApplicationProperties, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("ApplicationProperties changed:\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.msg.DeliveryAnnotations, m.DeliveryAnnotations, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("DeliveryAnnotations changed:\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestReadFrameReuseOwnership(t *testing.T) {
+	// Stream multiple small frames (<= controlScratchLimit) and a large frame
+	// sharing one scratch buffer; verify no earlier decoded slice is corrupted
+	// by later reads.
+	txn1 := []byte("tx-alpha-1111")
+	txn2 := []byte("tx-bravo-2222")
+	tag1 := []byte("tag-one")
+	pay1 := []byte("small-payload-one")
+	bigPay := bytes.Repeat([]byte("L"), 512)
+	errVal := []byte("err-binary-detail")
+
+	var stream bytes.Buffer
+	var scratch []byte
+	framesToWrite := []struct {
+		body    Body
+		payload []byte
+	}{
+		{&Transfer{Handle: 0, DeliveryID: ptr(uint32(1)), DeliveryTag: tag1, State: &TransactionalState{TxnID: txn1}}, pay1},
+		{&Disposition{Role: RoleReceiver, First: 1, State: &TransactionalState{TxnID: txn2, Outcome: &Accepted{}}}, nil},
+		{&Disposition{Role: RoleReceiver, First: 2, State: &Rejected{Error: &Error{Condition: "amqp:x", Info: encoding.Map{{Key: encoding.Symbol("bin"), Value: errVal}}}}}, nil},
+		{&Flow{IncomingWindow: 100, OutgoingWindow: 100}, nil},
+		{&Transfer{Handle: 0, DeliveryID: ptr(uint32(2)), DeliveryTag: []byte("tag-two")}, bigPay},
+	}
+	for _, fw := range framesToWrite {
+		var err error
+		scratch, err = WriteFrame(&stream, scratch, TypeAMQP, 0, fw.body, fw.payload)
+		if err != nil {
+			t.Fatalf("WriteFrame(%T) error: %v", fw.body, err)
+		}
+	}
+
+	var readScratch []byte
+	var got []Frame
+	for range framesToWrite {
+		f, err := ReadFrameReuse(&stream, 1<<20, &readScratch)
+		if err != nil {
+			t.Fatalf("ReadFrameReuse() error: %v", err)
+		}
+		got = append(got, f)
+	}
+	// Clobber readScratch completely to prove no decoded frame aliases it.
+	for i := range readScratch {
+		readScratch[i] = 0xff
+	}
+
+	tr1 := got[0].Body.(*Transfer)
+	if !bytes.Equal(tr1.Payload, pay1) || !bytes.Equal(tr1.DeliveryTag, tag1) {
+		t.Errorf("tr1 payload/tag corrupted: %q / %q", tr1.Payload, tr1.DeliveryTag)
+	}
+	if !bytes.Equal(tr1.State.(*TransactionalState).TxnID, txn1) {
+		t.Errorf("tr1 txnID corrupted: %q", tr1.State.(*TransactionalState).TxnID)
+	}
+	disp1 := got[1].Body.(*Disposition)
+	if !bytes.Equal(disp1.State.(*TransactionalState).TxnID, txn2) {
+		t.Errorf("disp1 txnID corrupted: %q", disp1.State.(*TransactionalState).TxnID)
+	}
+	disp2 := got[2].Body.(*Disposition)
+	if v, _ := disp2.State.(*Rejected).Error.Info.Get(encoding.Symbol("bin")); !bytes.Equal(v.([]byte), errVal) {
+		t.Errorf("disp2 error info binary corrupted: %v", v)
+	}
+	tr2 := got[4].Body.(*Transfer)
+	if !bytes.Equal(tr2.Payload, bigPay) {
+		t.Errorf("tr2 big payload corrupted")
+	}
+}
+
+func BenchmarkWriteFrameTransfer(b *testing.B) {
+	id := uint32(1)
+	fmt0 := uint32(0)
+	tr := &Transfer{Handle: 0, DeliveryID: &id, DeliveryTag: []byte{0, 0, 0, 0, 0, 0, 0, 1}, MessageFormat: &fmt0}
+	payload := make([]byte, 1024)
+	var scratch []byte
+	var dst bytes.Buffer
+	dst.Grow(2048)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		dst.Reset()
+		var err error
+		scratch, err = WriteFrame(&dst, scratch, TypeAMQP, 0, tr, payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDecodeTransferFrame(b *testing.B) {
+	id := uint32(1)
+	fmt0 := uint32(0)
+	tr := &Transfer{Handle: 0, DeliveryID: &id, DeliveryTag: []byte{0, 0, 0, 0, 0, 0, 0, 1}, MessageFormat: &fmt0}
+	buf, err := AppendFrame(nil, TypeAMQP, 0, tr, make([]byte, 1024))
+	if err != nil {
+		b.Fatal(err)
+	}
+	body := buf[HeaderSize:]
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := Decode(body); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRewriteHeaderAnnotations(b *testing.B) {
+	raw, err := MarshalMessage(&Message{
+		Header:                &Header{Durable: true},
+		MessageAnnotations:    encoding.Map{{Key: encoding.Symbol("x-opt-sequence-number"), Value: int64(1)}},
+		Properties:            &Properties{MessageID: "mid-12345", ContentType: "application/json"},
+		ApplicationProperties: encoding.Map{{Key: "k1", Value: "v1"}, {Key: "k2", Value: int64(2)}},
+		Data:                  [][]byte{make([]byte, 2048)},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	lock := encoding.UUID{1, 2, 3, 4}
+	ts := time.UnixMilli(1735689660000).UTC()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, err := RewriteHeaderAnnotations(raw, func(h *Header, da, ma *encoding.Map) bool {
+			h.DeliveryCount = 1
+			da.Set(encoding.Symbol("x-opt-lock-token"), lock)
+			ma.Set(encoding.Symbol("x-opt-locked-until"), ts)
+			return true
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkInspectIncoming(b *testing.B) {
+	raw, err := MarshalMessage(&Message{
+		Header:                &Header{Durable: true},
+		Properties:            &Properties{MessageID: "mid-12345", ContentType: "application/json"},
+		ApplicationProperties: encoding.Map{{Key: "k1", Value: "v1"}, {Key: "k2", Value: int64(2)}},
+		Data:                  [][]byte{make([]byte, 2048)},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("no_app_props", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := InspectIncoming(raw, false); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("with_app_props", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := InspectIncoming(raw, true); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

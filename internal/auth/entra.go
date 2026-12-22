@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +31,10 @@ type Entra struct {
 	Keys func(ctx context.Context) (map[string]*rsa.PublicKey, error)
 	// Leeway tolerates clock differences in exp and nbf.
 	Leeway time.Duration
+
+	// refreshKeys, when set (by NewJWKS), forces a rate-limited refetch of
+	// the JWKS when validate sees an unknown kid.
+	refreshKeys func(ctx context.Context) (map[string]*rsa.PublicKey, error)
 }
 
 type jwtClaims struct {
@@ -83,11 +88,13 @@ func (e *Entra) validate(ctx context.Context, token string, now time.Time) (stri
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("fetching the signing keys: %w", err)
 	}
-	key := keys[hdr.Kid]
-	if key == nil && hdr.Kid == "" && len(keys) == 1 {
-		for _, k := range keys {
-			key = k
+	key := lookupKey(keys, hdr.Kid)
+	if key == nil && hdr.Kid != "" && e.refreshKeys != nil {
+		refreshed, err := e.refreshKeys(ctx)
+		if err != nil {
+			return "", time.Time{}, fmt.Errorf("fetching the signing keys: %w", err)
 		}
+		key = lookupKey(refreshed, hdr.Kid)
 	}
 	if key == nil {
 		return "", time.Time{}, fmt.Errorf("unknown signing key %q", hdr.Kid)
@@ -139,47 +146,101 @@ func (a *Authority) authenticateJWT(ctx context.Context, token string) (*Claims,
 	return &Claims{Grants: a.grantsFor(principal), Expires: expires, Principal: principal, Source: "jwt"}, nil
 }
 
+func lookupKey(keys map[string]*rsa.PublicKey, kid string) *rsa.PublicKey {
+	if key := keys[kid]; key != nil {
+		return key
+	}
+	if kid == "" && len(keys) == 1 {
+		for _, k := range keys {
+			return k
+		}
+	}
+	return nil
+}
+
+const (
+	jwksCacheTTL       = 10 * time.Minute
+	jwksMinRefreshWait = 30 * time.Second
+)
+
 // NewJWKS returns an Entra that reads its keys from a JWKS URL, caching
-// them for ten minutes and refetching when a key is unknown.
+// them for ten minutes and refetching (rate-limited) when a key is unknown.
 func NewJWKS(issuer, url string, client *http.Client) *Entra {
+	return newJWKS(issuer, url, client, jwksCacheTTL, jwksMinRefreshWait, time.Now)
+}
+
+type jwksCacheEntry struct {
+	keys    map[string]*rsa.PublicKey
+	fetched time.Time
+}
+
+func newJWKS(issuer, url string, client *http.Client, ttl, minRefresh time.Duration, now func() time.Time) *Entra {
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
+	if now == nil {
+		now = time.Now
+	}
 	var (
-		mu      sync.Mutex
-		keys    map[string]*rsa.PublicKey
-		fetched time.Time
+		cache       atomic.Pointer[jwksCacheEntry]
+		fetchMu     sync.Mutex
+		lastRefresh time.Time
 	)
+	fetch := func(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return nil, err
+		}
+		return parseJWKS(data)
+	}
 	return &Entra{
 		Issuer: issuer, Leeway: time.Minute,
 		Keys: func(ctx context.Context) (map[string]*rsa.PublicKey, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if keys != nil && time.Since(fetched) < 10*time.Minute {
-				return keys, nil
+			if c := cache.Load(); c != nil && now().Sub(c.fetched) < ttl {
+				return c.keys, nil
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			fetchMu.Lock()
+			defer fetchMu.Unlock()
+			if c := cache.Load(); c != nil && now().Sub(c.fetched) < ttl {
+				return c.keys, nil
+			}
+			k, err := fetch(ctx)
 			if err != nil {
 				return nil, err
 			}
-			resp, err := client.Do(req)
+			cache.Store(&jwksCacheEntry{keys: k, fetched: now()})
+			return k, nil
+		},
+		refreshKeys: func(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+			fetchMu.Lock()
+			defer fetchMu.Unlock()
+			t := now()
+			if c := cache.Load(); c != nil && !lastRefresh.IsZero() && t.Sub(lastRefresh) < minRefresh {
+				return c.keys, nil
+			}
+			// Record attempt timestamp before and after fetch so failing
+			// refreshes are rate-limited just like successful ones.
+			lastRefresh = t
+			k, err := fetch(ctx)
+			t = now()
+			lastRefresh = t
 			if err != nil {
 				return nil, err
 			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
-			}
-			data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			if err != nil {
-				return nil, err
-			}
-			k, err := parseJWKS(data)
-			if err != nil {
-				return nil, err
-			}
-			keys, fetched = k, time.Now()
-			return keys, nil
+			cache.Store(&jwksCacheEntry{keys: k, fetched: t})
+			return k, nil
 		},
 	}
 }

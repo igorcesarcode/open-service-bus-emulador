@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.opentelemetry.io/otel/attribute"
-	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/metrics"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/store"
@@ -19,39 +19,109 @@ import (
 // kept, enough for the 30-day interval of the portal.
 const DefaultMetricsRetention = 30 * 24 * time.Hour
 
-// scope lists the metric entities an event on e counts for: the entity, and
-// the topic of a subscription. The namespace is always added by the
-// recorder.
-func scope(e *Entity) []string {
+func requestOutcome(err error) metrics.Name {
+	switch {
+	case err == nil:
+		return metrics.SuccessfulRequests
+	case errors.Is(err, ErrQuotaExceeded):
+		return metrics.ThrottledRequests
+	case isUserError(err):
+		return metrics.UserErrors
+	default:
+		return metrics.ServerErrors
+	}
+}
+
+func (b *Broker) countersFor(e *Entity) (ec, parent *metrics.EntityCounters) {
 	if e == nil {
-		return nil
+		return b.nsCounters, nil
 	}
+	if e.state != nil && e.state.counters != nil {
+		return e.state.counters, e.state.parentCounters
+	}
+	ec = b.rec.Entity(e.Path)
 	if e.Topic != nil {
-		return []string{e.Path, e.Topic.Path}
+		parent = b.rec.Entity(e.Topic.Path)
 	}
-	return []string{e.Path}
+	return ec, parent
+}
+
+// recordRequest records one request on e, its outcome, and optionally a
+// message count, all with a single clock read and zero locks/allocs.
+func (b *Broker) recordRequest(e *Entity, err error, msgName metrics.Name, msgCount int) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	ec, parent := b.countersFor(e)
+	ec.RecordRequest(b.now(), requestOutcome(err), msgName, int64(msgCount), parent)
+	if telemetry.Enabled() {
+		telemetry.Add(context.Background(), telemetry.Requests, 1, requestAttrs(e, err)...)
+		if msgCount > 0 && e != nil {
+			switch msgName {
+			case metrics.IncomingMessages:
+				telemetry.Add(context.Background(), telemetry.MessagesSent, int64(msgCount), telemetry.Entity(e.DisplayPath()))
+			case metrics.OutgoingMessages:
+				telemetry.Add(context.Background(), telemetry.MessagesReceived, int64(msgCount), telemetry.Entity(e.DisplayPath()))
+			}
+		}
+	}
 }
 
 // request records one request on e, and whether it succeeded. A request
 // that failed because the caller gave up is not counted.
 func (b *Broker) request(e *Entity, err error) {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	b.recordRequest(e, err, "", 0)
+}
+
+// recordBatchRequests records a batch of request outcomes (and optional
+// message count) on e with a single timestamp and zero locks/allocs.
+func (b *Broker) recordBatchRequests(e *Entity, okN, throttledN, userErrN, serverErrN int, msgName metrics.Name, msgCount int) {
+	total := okN + throttledN + userErrN + serverErrN
+	if total == 0 && msgCount == 0 {
 		return
 	}
-	at, entities := b.now(), scope(e)
-	b.rec.Add(at, metrics.IncomingRequests, 1, entities...)
-	if telemetry.Enabled() {
-		telemetry.Add(context.Background(), telemetry.Requests, 1, requestAttrs(e, err)...)
+	at := b.now()
+	ec, parent := b.countersFor(e)
+	if total > 0 {
+		ec.Add(at, metrics.IncomingRequests, int64(total), parent)
 	}
-	switch {
-	case err == nil:
-		b.rec.Add(at, metrics.SuccessfulRequests, 1, entities...)
-	case errors.Is(err, ErrQuotaExceeded):
-		b.rec.Add(at, metrics.ThrottledRequests, 1, entities...)
-	case isUserError(err):
-		b.rec.Add(at, metrics.UserErrors, 1, entities...)
-	default:
-		b.rec.Add(at, metrics.ServerErrors, 1, entities...)
+	if okN > 0 {
+		ec.Add(at, metrics.SuccessfulRequests, int64(okN), parent)
+	}
+	if throttledN > 0 {
+		ec.Add(at, metrics.ThrottledRequests, int64(throttledN), parent)
+	}
+	if userErrN > 0 {
+		ec.Add(at, metrics.UserErrors, int64(userErrN), parent)
+	}
+	if serverErrN > 0 {
+		ec.Add(at, metrics.ServerErrors, int64(serverErrN), parent)
+	}
+	if msgCount > 0 && msgName != "" {
+		ec.Add(at, msgName, int64(msgCount), parent)
+	}
+	if telemetry.Enabled() {
+		ctx := context.Background()
+		if okN > 0 {
+			telemetry.Add(ctx, telemetry.Requests, int64(okN), requestAttrs(e, nil)...)
+		}
+		if throttledN > 0 {
+			telemetry.Add(ctx, telemetry.Requests, int64(throttledN), requestAttrs(e, ErrQuotaExceeded)...)
+		}
+		if userErrN > 0 {
+			telemetry.Add(ctx, telemetry.Requests, int64(userErrN), requestAttrs(e, ErrInvalidOperation)...)
+		}
+		if serverErrN > 0 {
+			telemetry.Add(ctx, telemetry.Requests, int64(serverErrN), requestAttrs(e, errors.New("server error"))...)
+		}
+		if msgCount > 0 && e != nil {
+			switch msgName {
+			case metrics.IncomingMessages:
+				telemetry.Add(ctx, telemetry.MessagesSent, int64(msgCount), telemetry.Entity(e.DisplayPath()))
+			case metrics.OutgoingMessages:
+				telemetry.Add(ctx, telemetry.MessagesReceived, int64(msgCount), telemetry.Entity(e.DisplayPath()))
+			}
+		}
 	}
 }
 
@@ -103,37 +173,24 @@ func isUserError(err error) bool {
 	return false
 }
 
-// messages records n messages sent to or received from e.
-func (b *Broker) messages(name metrics.Name, n int, e *Entity) {
-	b.rec.Add(b.now(), name, int64(n), scope(e)...)
-	if telemetry.Enabled() && e != nil {
-		switch name {
-		case metrics.IncomingMessages:
-			telemetry.Add(context.Background(), telemetry.MessagesSent, int64(n), telemetry.Entity(e.DisplayPath()))
-		case metrics.OutgoingMessages:
-			telemetry.Add(context.Background(), telemetry.MessagesReceived, int64(n), telemetry.Entity(e.DisplayPath()))
-		}
-	}
-}
-
 // ConnectionOpened and ConnectionClosed record AMQP connections.
 func (b *Broker) ConnectionOpened() {
 	b.conns.Add(1)
-	b.rec.Add(b.now(), metrics.ConnectionsOpened, 1)
+	b.nsCounters.Add(b.now(), metrics.ConnectionsOpened, 1, nil)
 }
 
 // ConnectionClosed records the end of a connection counted by
 // ConnectionOpened.
 func (b *Broker) ConnectionClosed() {
 	b.conns.Add(-1)
-	b.rec.Add(b.now(), metrics.ConnectionsClosed, 1)
+	b.nsCounters.Add(b.now(), metrics.ConnectionsClosed, 1, nil)
 }
 
 // gaugeSamples reads the message counts of the entities that count for only:
 // all of them when only is empty. A topic adds up its subscriptions, and the
 // namespace adds up everything.
-func (b *Broker) gaugeSamples(ctx context.Context, minute int64, only string) ([]metrics.Sample, error) {
-	entities := b.entitySnapshot()
+func (b *Broker) gaugeSamples(_ context.Context, minute int64, only string) ([]metrics.Sample, error) {
+	rt := b.routes.Load()
 	sums := map[string]*store.Counts{metrics.Namespace: {}}
 	add := func(path string, c store.Counts) {
 		s := sums[path]
@@ -147,42 +204,37 @@ func (b *Broker) gaugeSamples(ctx context.Context, minute int64, only string) ([
 		s.Scheduled += c.Scheduled
 		s.SizeBytes += c.SizeBytes
 	}
-	err := b.store.Read(ctx, func(tx *store.Tx) error {
-		for _, e := range entities {
+	if rt != nil {
+		for _, e := range rt.byID {
 			if e.Kind == KindTopic {
-				add(e.Path, store.Counts{})
+				if only == metrics.Namespace || e.Path == only {
+					add(e.Path, store.Counts{})
+				}
 				continue
 			}
-			if only != metrics.Namespace && !slices.Contains(scope(e), only) {
+			if only != metrics.Namespace && e.Path != only && (e.Topic == nil || e.Topic.Path != only) {
 				continue
 			}
-			c, err := tx.CountMessages(e.id)
+			c, err := b.store.FastCounts(e.id)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			for _, p := range append(scope(e), metrics.Namespace) {
-				add(p, c)
+			add(e.Path, c)
+			if e.Topic != nil {
+				add(e.Topic.Path, c)
 			}
+			add(metrics.Namespace, c)
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	var out []metrics.Sample
+	out := make([]metrics.Sample, 0, len(sums)*5+1)
 	for path, c := range sums {
-		for _, v := range []struct {
-			name  metrics.Name
-			value int64
-		}{
-			{metrics.ActiveMessages, c.Active},
-			{metrics.DeadletteredMessages, c.DeadLetter},
-			{metrics.TransferDeadletteredMessages, c.TransferDeadLetter},
-			{metrics.ScheduledMessages, c.Scheduled},
-			{metrics.Size, c.SizeBytes},
-		} {
-			out = append(out, metrics.Sample{Entity: path, Minute: minute, Name: v.name, Value: v.value})
-		}
+		out = append(out,
+			metrics.Sample{Entity: path, Minute: minute, Name: metrics.ActiveMessages, Value: c.Active},
+			metrics.Sample{Entity: path, Minute: minute, Name: metrics.DeadletteredMessages, Value: c.DeadLetter},
+			metrics.Sample{Entity: path, Minute: minute, Name: metrics.TransferDeadletteredMessages, Value: c.TransferDeadLetter},
+			metrics.Sample{Entity: path, Minute: minute, Name: metrics.ScheduledMessages, Value: c.Scheduled},
+			metrics.Sample{Entity: path, Minute: minute, Name: metrics.Size, Value: c.SizeBytes},
+		)
 	}
 	out = append(out, metrics.Sample{Entity: metrics.Namespace, Minute: minute, Name: metrics.ActiveConnections, Value: b.conns.Load()})
 	return out, nil
@@ -193,28 +245,49 @@ func (b *Broker) gaugeSamples(ctx context.Context, minute int64, only string) ([
 // minute is written too, for shutdown.
 func (b *Broker) flushMetrics(ctx context.Context, at time.Time, final bool) error {
 	cur := metrics.Minute(at)
-	b.obsMu.Lock()
-	defer b.obsMu.Unlock()
-	sampleGauges := cur > b.sampled
+	if !final && cur <= b.sampled.Load() {
+		return nil
+	}
+	// Read gauges outside obsMu so Metrics() readers are not blocked.
 	var gauges []metrics.Sample
-	if sampleGauges {
+	if cur > b.sampled.Load() {
 		var err error
 		if gauges, err = b.gaugeSamples(ctx, cur, metrics.Namespace); err != nil {
 			return err
 		}
 	}
+	b.obsMu.Lock()
+	defer b.obsMu.Unlock()
+	sampleGauges := cur > b.sampled.Load()
+	if !sampleGauges {
+		gauges = nil
+	}
 	counters := b.rec.Drain(at, final)
 	if len(counters) == 0 && !sampleGauges {
 		return nil
 	}
+	var addRows []store.Metric
+	if len(counters) > 0 {
+		addRows = make([]store.Metric, len(counters))
+		for i, s := range counters {
+			addRows[i] = store.Metric{Entity: s.Entity, Minute: s.Minute, Name: string(s.Name), Value: s.Value}
+		}
+	}
+	var setRows []store.Metric
+	if len(gauges) > 0 {
+		setRows = make([]store.Metric, len(gauges))
+		for i, s := range gauges {
+			setRows[i] = store.Metric{Entity: s.Entity, Minute: s.Minute, Name: string(s.Name), Value: s.Value}
+		}
+	}
 	err := b.store.Write(ctx, func(tx *store.Tx) error {
-		for _, s := range counters {
-			if err := tx.AddMetric(store.Metric{Entity: s.Entity, Minute: s.Minute, Name: string(s.Name), Value: s.Value}); err != nil {
+		if len(addRows) > 0 {
+			if err := tx.AddMetrics(addRows); err != nil {
 				return err
 			}
 		}
-		for _, s := range gauges {
-			if err := tx.SetMetric(store.Metric{Entity: s.Entity, Minute: s.Minute, Name: string(s.Name), Value: s.Value}); err != nil {
+		if len(setRows) > 0 {
+			if err := tx.SetMetrics(setRows); err != nil {
 				return err
 			}
 		}
@@ -233,7 +306,7 @@ func (b *Broker) flushMetrics(ctx context.Context, at time.Time, final bool) err
 		return err
 	}
 	if sampleGauges {
-		b.sampled = cur
+		b.sampled.Store(cur)
 	}
 	return nil
 }

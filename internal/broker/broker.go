@@ -8,14 +8,18 @@ package broker
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
+	randv2 "math/rand/v2"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/amqp/encoding"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/metrics"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/store"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/telemetry"
@@ -46,6 +50,13 @@ type Options struct {
 	MetricsRetention time.Duration
 }
 
+// closedChan is an already-closed channel returned by Changed for deleted entities.
+var closedChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // Broker holds the entities of one namespace.
 type Broker struct {
 	store *store.Ref
@@ -59,36 +70,33 @@ type Broker struct {
 	// store transaction.
 	adminMu sync.Mutex
 
-	// mu guards the in-memory indexes. It is never held across a store
-	// write, and never taken inside a store transaction: the store has a
-	// single writer connection, so either would deadlock against a
-	// transaction waiting for mu.
+	// mu guards mutations to the in-memory indexes. Data-path reads go
+	// through the lock-free routes atomic.Pointer snapshot instead, so mu is
+	// never held across a store write and never taken inside a store
+	// transaction.
 	mu       sync.RWMutex
 	entities map[string]*Entity // by normalized path
 	byID     map[int64]*Entity
 	rules    map[int64][]*compiledRule // by subscription id
-	waiters  map[int64]chan struct{}
 
 	// routes is republished by publishLocked after every change of
 	// entities or rules.
 	routes atomic.Pointer[routes]
 
-	// act holds the use of entities by receive and peek, which write nothing.
-	act activity
-
-	// lastPurge is when the timer loop last forgot old message ids.
-	lastPurge time.Time
+	// lastPurge is when the timer loop last forgot old message ids (Unix ms).
+	lastPurge atomic.Int64
 
 	// rec counts events in memory until flushMetrics writes them. obsMu
 	// keeps a flush from hiding counters from a concurrent Metrics read.
-	rec       *metrics.Recorder
-	obsMu     sync.RWMutex
-	sampled   int64 // minute of the last gauge sample
-	retention time.Duration
-	conns     atomic.Int64
-	onDelete  func(ctx context.Context, path string)
-	maxBatch  int
-	readOnly  atomic.Bool
+	rec        *metrics.Recorder
+	nsCounters *metrics.EntityCounters
+	obsMu      sync.RWMutex
+	sampled    atomic.Int64 // minute of the last gauge sample (math.MinInt64 initially)
+	retention  time.Duration
+	conns      atomic.Int64
+	onDelete   func(ctx context.Context, path string)
+	maxBatch   int
+	readOnly   atomic.Bool
 
 	metaMu sync.RWMutex
 	meta   Meta
@@ -98,34 +106,41 @@ type Broker struct {
 	partitions   int
 
 	poke chan struct{}
-	// nextWake is the deadline the timer loop sleeps until, in Unix
-	// milliseconds, or 0 while it runs or has nothing to wait for.
+	// nextWake is the actual deadline the timer loop sleeps until, in Unix
+	// milliseconds (never zeroed while sweeping; capped at now+maxTimerSleep).
 	nextWake atomic.Int64
-	cancel   context.CancelFunc
-	done     chan struct{}
+	// wantWake records the earliest future deadline requested via wakeIfBefore
+	// (math.MaxInt64 when none).
+	wantWake atomic.Int64
+	// forceSweep is set by wakeTimers to force an immediate DB sweep.
+	forceSweep atomic.Bool
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 // New loads the entities in st and starts the background timers. Close
 // stops them; it does not close st.
 func New(ctx context.Context, st *store.Store, opts Options) (*Broker, error) {
+	rec := metrics.NewRecorder()
 	b := &Broker{
-		store:    store.NewRef(st),
-		now:      opts.Now,
-		log:      opts.Logger,
-		events:   opts.Events,
-		entities: make(map[string]*Entity),
-		byID:     make(map[int64]*Entity),
-		rules:    make(map[int64][]*compiledRule),
-		waiters:  make(map[int64]chan struct{}),
-		poke:     make(chan struct{}, 1),
-		done:     make(chan struct{}),
-
-		rec:        metrics.NewRecorder(),
+		store:      store.NewRef(st),
+		now:        opts.Now,
+		log:        opts.Logger,
+		events:     opts.Events,
+		entities:   make(map[string]*Entity),
+		byID:       make(map[int64]*Entity),
+		rules:      make(map[int64][]*compiledRule),
+		poke:       make(chan struct{}, 1),
+		done:       make(chan struct{}),
+		rec:        rec,
+		nsCounters: rec.Entity(metrics.Namespace),
 		retention:  opts.MetricsRetention,
 		onDelete:   opts.OnDelete,
 		maxBatch:   opts.MaxBatchDelete,
 		partitions: opts.Partitions,
 	}
+	b.sampled.Store(math.MinInt64)
+	b.wantWake.Store(math.MaxInt64)
 	if b.now == nil {
 		b.now = time.Now
 	}
@@ -141,15 +156,15 @@ func New(ctx context.Context, st *store.Store, opts Options) (*Broker, error) {
 	if b.retention <= 0 {
 		b.retention = DefaultMetricsRetention
 	}
-	if err := b.load(ctx); err != nil {
+	// Time the emulator was stopped does not count toward
+	// auto-delete-on-idle; touch before loading so in-memory AccessedAt matches.
+	if err := b.store.Write(ctx, func(tx *store.Tx) error { return tx.TouchAll(b.nowMillis()) }); err != nil {
+		return nil, err
+	}
+	if _, err := b.load(ctx); err != nil {
 		return nil, err
 	}
 	if err := b.loadMeta(ctx); err != nil {
-		return nil, err
-	}
-	// Time the emulator was stopped does not count toward
-	// auto-delete-on-idle.
-	if err := b.store.Write(ctx, func(tx *store.Tx) error { return tx.TouchAll(b.nowMillis()) }); err != nil {
 		return nil, err
 	}
 	tctx, cancel := context.WithCancel(context.Background())
@@ -165,16 +180,17 @@ func (b *Broker) Close() error {
 	return b.flushMetrics(context.Background(), b.now(), true)
 }
 
-func (b *Broker) load(ctx context.Context) error {
+func (b *Broker) load(ctx context.Context) (map[int64]*Entity, error) {
 	entities, byID, rules, err := b.readState(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	b.mu.Lock()
+	oldByID := b.byID
 	b.entities, b.byID, b.rules = entities, byID, rules
 	b.publishLocked()
 	b.mu.Unlock()
-	return nil
+	return oldByID, nil
 }
 
 // readState reads the entities and rules of the current store.
@@ -203,6 +219,9 @@ func (b *Broker) readState(ctx context.Context) (map[string]*Entity, map[int64]*
 			if r.ParentID != 0 {
 				e.Topic = byID[r.ParentID]
 			}
+			e.state = b.newEntityState(e)
+			// Loaded entities may have pre-existing locks from before restart/swap.
+			e.state.markNeedsDLQScan()
 			entities[e.Path] = e
 			byID[e.id] = e
 		}
@@ -229,15 +248,19 @@ func (b *Broker) SwapStore(ctx context.Context, st *store.Store) error {
 	b.adminMu.Lock()
 	defer b.adminMu.Unlock()
 	b.store.Set(st)
-	if err := b.load(ctx); err != nil {
+	oldByID, err := b.load(ctx)
+	if err != nil {
 		return err
 	}
-	b.mu.Lock()
-	for id, ch := range b.waiters {
-		close(ch)
-		delete(b.waiters, id)
+	rt := b.routes.Load()
+	for _, old := range oldByID {
+		if old.state != nil {
+			old.state.notify()
+		}
+		if rt == nil || rt.byPath[old.Path] == nil {
+			b.rec.Forget(old.Path)
+		}
 	}
-	b.mu.Unlock()
 	b.wakeTimers()
 	return nil
 }
@@ -247,8 +270,11 @@ func (b *Broker) nowMillis() int64 { return b.now().UnixMilli() }
 // CreateQueue creates a queue. It returns ErrEntityExists if an entity
 // with the same path exists.
 func (b *Broker) CreateQueue(ctx context.Context, name string, props Properties) (_ *Entity, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.create_queue")
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.create_queue")
+		defer done(&err)
+	}
 	if err := validateName(name, true); err != nil {
 		return nil, err
 	}
@@ -259,8 +285,11 @@ func (b *Broker) CreateQueue(ctx context.Context, name string, props Properties)
 
 // CreateTopic creates a topic.
 func (b *Broker) CreateTopic(ctx context.Context, name string, props Properties) (_ *Entity, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.create_topic")
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.create_topic")
+		defer done(&err)
+	}
 	if err := validateName(name, true); err != nil {
 		return nil, err
 	}
@@ -271,8 +300,11 @@ func (b *Broker) CreateTopic(ctx context.Context, name string, props Properties)
 
 // CreateSubscription creates a subscription on topic.
 func (b *Broker) CreateSubscription(ctx context.Context, topic, name string, props Properties) (_ *Entity, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.create_subscription")
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.create_subscription")
+		defer done(&err)
+	}
 	if err := validateName(name, false); err != nil {
 		return nil, err
 	}
@@ -361,6 +393,7 @@ func (b *Broker) insertEntity(ctx context.Context, e *Entity) (*Entity, error) {
 		return nil, err
 	}
 	e.id = row.ID
+	e.state = b.newEntityState(e)
 	b.mu.Lock()
 	b.entities[e.Path] = e
 	b.byID[e.id] = e
@@ -369,13 +402,19 @@ func (b *Broker) insertEntity(ctx context.Context, e *Entity) (*Entity, error) {
 	}
 	b.publishLocked()
 	b.mu.Unlock()
+	if autoDeletes(e) {
+		b.wakeIfBefore(idleDeadline(e, now.UnixMilli()))
+	}
 	return e.clone(), nil
 }
 
 // UpdateEntity replaces the properties of the entity at path.
 func (b *Broker) UpdateEntity(ctx context.Context, path string, props Properties) (_ *Entity, err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.update_entity", telemetry.Entity(path))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.update_entity", telemetry.Entity(path))
+		defer done(&err)
+	}
 	if err := b.checkWritable(ctx); err != nil {
 		return nil, err
 	}
@@ -409,28 +448,43 @@ func (b *Broker) updateEntity(ctx context.Context, path string, props Properties
 		return nil, err
 	}
 	now := b.now().UTC().Truncate(time.Millisecond)
+	nowMs := now.UnixMilli()
 	err = b.store.Write(ctx, func(tx *store.Tx) error {
 		// An update is activity for auto-delete-on-idle.
-		if err := tx.UpdateEntity(&store.Entity{ID: e.id, Path: e.Path, Props: raw, UpdatedAt: now.UnixMilli(), AccessedAt: now.UnixMilli()}); err != nil {
+		if err := tx.UpdateEntity(&store.Entity{ID: e.id, Path: e.Path, Props: raw, UpdatedAt: nowMs, AccessedAt: nowMs}); err != nil {
 			return err
 		}
-		return touchTx(tx, e, now.UnixMilli())
+		return touchTx(tx, e, nowMs)
 	})
 	if err != nil {
 		return nil, err
 	}
 	// Entities are shared with in-flight operations, so replace rather
-	// than mutate.
+	// than mutate. The shared *entityState pointer is preserved.
 	updated := e.clone()
 	updated.Properties = props
 	updated.UpdatedAt = now
 	updated.AccessedAt = now
+	if updated.state != nil {
+		updated.state.touch(nowMs)
+		if props.MaxDeliveryCount < e.Properties.MaxDeliveryCount {
+			updated.state.markNeedsDLQScan()
+		}
+	}
+	if updated.Topic != nil && updated.Topic.state != nil {
+		updated.Topic.state.touch(nowMs)
+	}
 	b.mu.Lock()
 	b.replaceLocked(e, updated)
-	b.notifyLocked(e.id)
 	b.publishLocked()
 	b.mu.Unlock()
-	return updated.clone(), nil
+	if updated.state != nil {
+		updated.state.notify()
+	}
+	if autoDeletes(updated) {
+		b.wakeIfBefore(idleDeadline(updated, nowMs))
+	}
+	return updated.cloneWithActivity(), nil
 }
 
 func (b *Broker) replaceLocked(old, updated *Entity) {
@@ -451,8 +505,11 @@ func (b *Broker) replaceLocked(old, updated *Entity) {
 // DeleteEntity deletes the entity at path with its messages; deleting a
 // topic deletes its subscriptions.
 func (b *Broker) DeleteEntity(ctx context.Context, path string) (err error) {
-	ctx, done := telemetry.Operation(ctx, "broker.delete_entity", telemetry.Entity(path))
-	defer done(&err)
+	if telemetry.Enabled() {
+		var done func(*error)
+		ctx, done = telemetry.Operation(ctx, "broker.delete_entity", telemetry.Entity(path))
+		defer done(&err)
+	}
 	if err := b.checkWritable(ctx); err != nil {
 		return err
 	}
@@ -484,72 +541,75 @@ func (b *Broker) deleteLocked(ctx context.Context, path, detail string) error {
 	if b.onDelete != nil && e.Kind != KindSubscription {
 		b.onDelete(ctx, e.Path)
 	}
+	var removed []*Entity
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for p, x := range b.entities {
 		if x.id == e.id || x.Topic != nil && x.Topic.id == e.id {
 			delete(b.entities, p)
 			delete(b.byID, x.id)
 			delete(b.rules, x.id)
-			b.act.forget(x.id)
-			b.notifyLocked(x.id)
+			removed = append(removed, x)
 		}
 	}
 	b.publishLocked()
-	return nil
-}
-
-// entitySnapshot returns a copy of the entity index by ID, for use inside
-// store transactions where mu must not be taken.
-func (b *Broker) entitySnapshot() map[int64]*Entity {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	out := make(map[int64]*Entity, len(b.byID))
-	for id, e := range b.byID {
-		out[id] = e
+	b.mu.Unlock()
+	for _, x := range removed {
+		if x.state != nil {
+			x.state.notify()
+		}
+		b.rec.Forget(x.Path)
 	}
-	return out
+	return nil
 }
 
 // Entity returns the entity at path.
 func (b *Broker) Entity(path string) (*Entity, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	e := b.entities[NormalizePath(path)]
+	rt := b.routes.Load()
+	var e *Entity
+	if rt != nil {
+		e = rt.byPath[NormalizePath(path)]
+	}
 	if e == nil {
 		return nil, fmt.Errorf("%w: %s", ErrEntityNotFound, path)
 	}
-	return e.clone(), nil
+	return e.cloneWithActivity(), nil
+}
+
+// EntityByID returns the entity with store identifier id, or nil if not found.
+func (b *Broker) EntityByID(id int64) (*Entity, bool) {
+	rt := b.routes.Load()
+	if rt == nil {
+		return nil, false
+	}
+	e := rt.byID[id]
+	if e == nil {
+		return nil, false
+	}
+	return e.cloneWithActivity(), true
 }
 
 // Entities returns the entities of one kind sorted by path. For
 // subscriptions, topic restricts the result to one topic.
 func (b *Broker) Entities(kind EntityKind, topic string) []*Entity {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	rt := b.routes.Load()
+	if rt == nil {
+		return nil
+	}
+	normTopic := ""
+	if kind == KindSubscription && topic != "" {
+		normTopic = NormalizePath(topic)
+	}
 	var out []*Entity
-	for _, e := range b.entities {
+	for _, e := range rt.byPath {
 		if e.Kind != kind {
 			continue
 		}
-		if kind == KindSubscription && topic != "" && e.Topic.Path != NormalizePath(topic) {
+		if normTopic != "" && e.Topic.Path != normTopic {
 			continue
 		}
-		out = append(out, e.clone())
+		out = append(out, e.cloneWithActivity())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out
-}
-
-// subscriptionsLocked returns the current subscriptions of topic.
-func (b *Broker) subscriptionsLocked(topic *Entity) []*Entity {
-	var out []*Entity
-	for _, e := range b.entities {
-		if e.Kind == KindSubscription && e.Topic.id == topic.id {
-			out = append(out, e)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
 	return out
 }
 
@@ -557,9 +617,11 @@ func (b *Broker) subscriptionsLocked(topic *Entity) []*Entity {
 // "orders/$DeadLetterQueue" or "events/Subscriptions/audit".
 func (b *Broker) Resolve(address string) (Address, error) {
 	p, sq := splitAddress(address)
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	e := b.entities[p]
+	rt := b.routes.Load()
+	var e *Entity
+	if rt != nil {
+		e = rt.byPath[p]
+	}
 	if e == nil {
 		return Address{}, fmt.Errorf("%w: %s", ErrEntityNotFound, address)
 	}
@@ -574,37 +636,39 @@ func (b *Broker) Exists(address string) bool {
 
 // current returns the latest version of e, or nil if it was deleted.
 func (b *Broker) current(e *Entity) *Entity {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.byID[e.id]
+	if e == nil {
+		return nil
+	}
+	rt := b.routes.Load()
+	if rt == nil {
+		return nil
+	}
+	return rt.byID[e.id]
 }
 
 // Changed returns a channel that is closed the next time messages of the
 // entity may have become available. Callers must obtain the channel before
 // checking for messages, so no wakeup is missed.
 func (b *Broker) Changed(e *Entity) <-chan struct{} {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	ch, ok := b.waiters[e.id]
-	if !ok {
-		ch = make(chan struct{})
-		b.waiters[e.id] = ch
+	cur := b.current(e)
+	if cur == nil || cur.state == nil {
+		return closedChan
 	}
-	return ch
+	return cur.state.changed()
 }
 
 func (b *Broker) notify(ids ...int64) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, id := range ids {
-		b.notifyLocked(id)
+	if len(ids) == 0 {
+		return
 	}
-}
-
-func (b *Broker) notifyLocked(id int64) {
-	if ch, ok := b.waiters[id]; ok {
-		close(ch)
-		delete(b.waiters, id)
+	rt := b.routes.Load()
+	if rt == nil {
+		return
+	}
+	for _, id := range ids {
+		if e := rt.byID[id]; e != nil && e.state != nil {
+			e.state.notify()
+		}
 	}
 }
 
@@ -616,18 +680,56 @@ func (b *Broker) wakeForLocks(ds []*Delivery) {
 	if len(ds) == 0 {
 		return
 	}
-	until := ds[0].LockedUntil.UnixMilli()
-	for _, d := range ds[1:] {
-		until = min(until, d.LockedUntil.UnixMilli())
+	var until int64
+	for _, d := range ds {
+		if d.LockedUntil.IsZero() {
+			continue
+		}
+		ms := d.LockedUntil.UnixMilli()
+		if until == 0 || ms < until {
+			until = ms
+		}
 	}
-	next := b.nextWake.Load()
-	if next == 0 || next <= b.nowMillis() || until < next {
-		b.wakeTimers()
+	if until > 0 {
+		b.wakeIfBefore(until)
 	}
 }
 
-// wakeTimers makes the timer loop recompute its next deadline.
+// wakeIfBefore pokes the timer loop only if untilMs is sooner than the
+// deadline it is currently sleeping until (and within maxTimerSleep when the
+// loop has no earlier deadline). Future pokes simply shorten the sleep timer
+// without running a DB sweep.
+func (b *Broker) wakeIfBefore(untilMs int64) {
+	if untilMs <= 0 {
+		return
+	}
+	now := b.nowMillis()
+	cur := b.nextWake.Load()
+	if cur > now && untilMs >= cur {
+		return
+	}
+	if cur == 0 && untilMs > now+maxTimerSleep.Milliseconds() {
+		return
+	}
+	for {
+		prev := b.wantWake.Load()
+		if prev > 0 && prev <= untilMs {
+			break
+		}
+		if b.wantWake.CompareAndSwap(prev, untilMs) {
+			break
+		}
+	}
+	select {
+	case b.poke <- struct{}{}:
+	default:
+	}
+}
+
+// wakeTimers forces the timer loop to run a sweep and recompute its next
+// deadline immediately.
 func (b *Broker) wakeTimers() {
+	b.forceSweep.Store(true)
 	select {
 	case b.poke <- struct{}{}:
 	default:
@@ -638,16 +740,27 @@ func (b *Broker) wakeTimers() {
 // RFC 4122 byte order.
 type LockToken [16]byte
 
+var tokenRNGPool = sync.Pool{
+	New: func() any {
+		var seed [32]byte
+		_, _ = rand.Read(seed[:])
+		return randv2.NewChaCha8(seed)
+	},
+}
+
 func newLockToken() LockToken {
+	rng := tokenRNGPool.Get().(*randv2.ChaCha8)
 	var t LockToken
-	rand.Read(t[:])
+	binary.LittleEndian.PutUint64(t[0:8], rng.Uint64())
+	binary.LittleEndian.PutUint64(t[8:16], rng.Uint64())
+	tokenRNGPool.Put(rng)
 	t[6] = t[6]&0x0f | 0x40
 	t[8] = t[8]&0x3f | 0x80
 	return t
 }
 
 func (t LockToken) String() string {
-	return fmt.Sprintf("%x-%x-%x-%x-%x", t[0:4], t[4:6], t[6:8], t[8:10], t[10:])
+	return encoding.UUID(t).String()
 }
 
 func checkStatus(e *Entity, sending bool) error {
@@ -676,40 +789,31 @@ type Counts struct {
 // messages itself: its counts add up the scheduled messages and sizes of
 // its subscriptions.
 func (b *Broker) Counts(ctx context.Context, path string) (Counts, error) {
-	e, err := b.Entity(path)
+	rt := b.routes.Load()
+	var e *Entity
+	if rt != nil {
+		e = rt.byPath[NormalizePath(path)]
+	}
+	if e == nil {
+		return Counts{}, fmt.Errorf("%w: %s", ErrEntityNotFound, path)
+	}
+	var total Counts
+	total.AccessedAt = e.accessedAt()
+	if e.Kind == KindTopic {
+		for _, sr := range rt.subs[e.id] {
+			c, err := b.store.FastCounts(sr.e.id)
+			if err != nil {
+				return Counts{}, err
+			}
+			total.Scheduled += c.Scheduled
+			total.SizeBytes += c.SizeBytes
+		}
+		return total, nil
+	}
+	c, err := b.store.FastCounts(e.id)
 	if err != nil {
 		return Counts{}, err
 	}
-	ids := []int64{e.id}
-	if e.Kind == KindTopic {
-		ids = nil
-		for _, s := range b.Entities(KindSubscription, e.Path) {
-			ids = append(ids, s.id)
-		}
-	}
-	var total Counts
-	err = b.store.Read(ctx, func(tx *store.Tx) error {
-		at, err := tx.AccessedAt(e.id)
-		if err != nil {
-			return err
-		}
-		total.AccessedAt = time.UnixMilli(b.act.latest(e.id, at)).UTC()
-		for _, id := range ids {
-			c, err := tx.CountMessages(id)
-			if err != nil {
-				return err
-			}
-			if e.Kind == KindTopic {
-				c = store.Counts{Scheduled: c.Scheduled, SizeBytes: c.SizeBytes}
-			}
-			total.Active += c.Active
-			total.DeadLetter += c.DeadLetter
-			total.TransferDeadLetter += c.TransferDeadLetter
-			total.Scheduled += c.Scheduled
-			total.Deferred += c.Deferred
-			total.SizeBytes += c.SizeBytes
-		}
-		return nil
-	})
-	return total, err
+	total.Counts = c
+	return total, nil
 }

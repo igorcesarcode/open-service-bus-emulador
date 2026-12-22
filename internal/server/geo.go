@@ -99,7 +99,7 @@ func (s *Server) PairGeoDR(ctx context.Context, alias, primary, secondary string
 		return geoErr("the alias %q is the name of another namespace; an alias can reuse only its primary's name", alias)
 	}
 	for _, ns := range []*Namespace{p, sec} {
-		if ns.geoRep != nil {
+		if ns.hasGeoReplication() {
 			return geoErr("namespace %s uses Geo-Replication, which cannot be combined with Geo-DR", ns.name)
 		}
 		if a, paired := s.pairedLocked(ns); paired {
@@ -171,16 +171,28 @@ func (a *geoAlias) notify() {
 // stopPairing, which clears them, and then run would wait on nil forever.
 func (a *geoAlias) run(signal <-chan struct{}, done <-chan struct{}) {
 	defer a.wg.Done()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-done:
 			return
 		case <-signal:
 		}
+		if timer == nil {
+			timer = time.NewTimer(30 * time.Millisecond)
+		} else {
+			timer.Reset(30 * time.Millisecond)
+		}
 		for settled := false; !settled; {
 			select {
 			case <-signal:
-			case <-time.After(30 * time.Millisecond):
+				timer.Reset(30 * time.Millisecond)
+			case <-timer.C:
 				settled = true
 			case <-done:
 				return

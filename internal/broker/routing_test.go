@@ -83,11 +83,6 @@ func drain(t *testing.T, b *Broker, address string) []*Delivery {
 	if err != nil {
 		t.Fatalf("Receive(%s) error: %v", address, err)
 	}
-	for _, d := range ds {
-		if err := b.Complete(ctx, addr, d.LockToken); err != nil {
-			t.Fatalf("Complete() error: %v", err)
-		}
-	}
 	return ds
 }
 

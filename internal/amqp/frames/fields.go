@@ -150,17 +150,6 @@ func (f *fields) binary(i int) []byte {
 	return nil
 }
 
-func (f *fields) timestamp(i int) time.Time {
-	switch v := f.at(i).(type) {
-	case nil:
-		return time.Time{}
-	case time.Time:
-		return v
-	}
-	f.fail(i, "timestamp")
-	return time.Time{}
-}
-
 func (f *fields) fieldsMap(i int) encoding.Map {
 	switch v := f.at(i).(type) {
 	case nil:

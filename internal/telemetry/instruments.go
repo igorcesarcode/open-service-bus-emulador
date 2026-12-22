@@ -30,7 +30,6 @@ var (
 	StoreStatements      = counter("osb.store.statements", "{statement}", "SQL statements written")
 	HTTPRequests         = counter("osb.http.requests", "{request}", "HTTP requests served")
 	MCPToolCalls         = counter("osb.mcp.tool_calls", "{call}", "MCP tool calls")
-	AMQPFrames           = counter("osb.amqp.frames", "{frame}", "AMQP frames by direction and performative")
 
 	OperationDuration   = histogram("osb.operation.duration", "s", "Duration of broker and server operations")
 	MessageSize         = histogram("osb.message.size", "By", "Size of messages sent")
@@ -43,7 +42,6 @@ var (
 	HTTPDuration        = histogram("osb.http.duration", "s", "Duration of HTTP requests")
 
 	Connections = updown("osb.connections", "{connection}", "Open AMQP connections")
-	Links       = updown("osb.links", "{link}", "Open AMQP links")
 )
 
 func counter(name, unit, desc string) metric.Int64Counter {
@@ -91,17 +89,23 @@ func Seconds(ctx context.Context, h metric.Float64Histogram, d time.Duration, at
 }
 
 // Gauge registers an observable gauge whose value f computes at each export.
-func Gauge(name, unit, desc string, f func(ctx context.Context, observe func(value int64, attrs ...attribute.KeyValue))) {
-	g, err := meter.Int64ObservableGauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
+// Callers should unregister the returned Registration when shutting down.
+func Gauge(name, unit, desc string, f func(ctx context.Context, observe func(value int64, attrs ...attribute.KeyValue))) metric.Registration {
+	m := otel.Meter(scope)
+	g, err := m.Int64ObservableGauge(name, metric.WithUnit(unit), metric.WithDescription(desc))
 	if err != nil {
-		return
+		return nil
 	}
-	meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+	reg, err := m.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
 		f(ctx, func(value int64, attrs ...attribute.KeyValue) {
 			o.ObserveInt64(g, value, metric.WithAttributes(attrs...))
 		})
 		return nil
 	}, g)
+	if err != nil {
+		return nil
+	}
+	return reg
 }
 
 var noFinish = func(*error) {}
@@ -166,6 +170,3 @@ func SpanFromContext(ctx context.Context) trace.Span { return trace.SpanFromCont
 
 // Entity is the attribute naming a queue, topic or subscription path.
 func Entity(path string) attribute.KeyValue { return attribute.String("osb.entity", path) }
-
-// Count is the attribute giving how many items an operation handled.
-func Count(n int) attribute.KeyValue { return attribute.Int("osb.count", n) }

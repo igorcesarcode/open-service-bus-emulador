@@ -8,8 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,12 +20,14 @@ import (
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/unsupported"
 )
 
-// Handler serves the management API of a broker. Authorization headers
-// are accepted without validation.
+// Handler serves the management API of a broker.
 type Handler struct {
 	broker  *broker.Broker
 	log     *slog.Logger
 	started time.Time
+	// Namespace is the configured namespace name reported by $namespaceinfo.
+	// When empty, $namespaceinfo falls back to the host part of r.Host.
+	Namespace string
 	// Auth, when it is enabled, requires an Authorization header whose
 	// token gives Manage on the entity of the request.
 	Auth *auth.Authority
@@ -59,8 +61,24 @@ type request struct {
 	update bool
 }
 
+func requestScheme(r *http.Request) string {
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		p, _, _ := strings.Cut(proto, ",")
+		switch strings.ToLower(strings.TrimSpace(p)) {
+		case "https":
+			return "https"
+		case "http":
+			return "http"
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	req := &request{r: r, base: "https://" + r.Host + "/", update: r.Header.Get("If-Match") != ""}
+	req := &request{r: r, base: requestScheme(r) + "://" + r.Host + "/", update: r.Header.Get("If-Match") != ""}
 	var (
 		status int
 		body   string
@@ -97,6 +115,34 @@ func (h *Handler) authorize(r *http.Request) error {
 	return nil
 }
 
+// Supplementary authorization headers sent on PUT when configuring
+// ForwardTo or ForwardDeadLetteredMessagesTo.
+const (
+	headerSupplementaryAuth    = "ServiceBusSupplementaryAuthorization"
+	headerDLQSupplementaryAuth = "ServiceBusDlqSupplementaryAuthorization"
+)
+
+// authorizeForward verifies that the caller has Send permission on a
+// ForwardTo or ForwardDeadLetteredMessagesTo target when auth is enabled,
+// checking the supplementary header if present or the primary Authorization
+// header otherwise.
+func (h *Handler) authorizeForward(r *http.Request, target, headerName string) error {
+	if !h.Auth.Enabled() || target == "" {
+		return nil
+	}
+	scope := auth.EntityFromResource(target)
+	if supp := r.Header.Get(headerName); supp != "" {
+		if err := h.Auth.AuthorizeToken(r.Context(), supp, target, scope, auth.Send); err != nil {
+			return &statusError{http.StatusUnauthorized, "401: " + strings.TrimPrefix(err.Error(), "unauthorized: ")}
+		}
+		return nil
+	}
+	if err := h.Auth.AuthorizeToken(r.Context(), r.Header.Get("Authorization"), r.URL.String(), scope, auth.Send); err != nil {
+		return &statusError{http.StatusUnauthorized, "401: " + strings.TrimPrefix(err.Error(), "unauthorized: ")}
+	}
+	return nil
+}
+
 // authScope maps a request path to the scope its authorization is checked
 // against: the entity, or "" for namespace requests such as $Resources.
 func authScope(path string) string {
@@ -104,8 +150,12 @@ func authScope(path string) string {
 	if strings.HasPrefix(p, "$") {
 		return ""
 	}
-	if i := strings.Index(p, "/rules"); i >= 0 {
-		p = p[:i]
+	if topic, rest, ok := cutSegment(p, "subscriptions"); ok {
+		sub, _, _ := strings.Cut(rest, "/")
+		if sub == "" {
+			return topic
+		}
+		return topic + "/subscriptions/" + sub
 	}
 	return p
 }
@@ -134,18 +184,19 @@ func errorStatus(err error) int {
 // or rule path only when it has a Subscriptions segment.
 func (h *Handler) route(ctx context.Context, req *request) (int, string, error) {
 	path := strings.TrimPrefix(req.r.URL.Path, "/")
+	trimmed := strings.TrimSuffix(path, "/")
 	method := req.r.Method
 	switch {
 	case path == "":
 		return 0, "", &statusError{http.StatusNotFound, "no entity in the request path"}
-	case strings.EqualFold(path, "$namespaceinfo"):
+	case strings.EqualFold(trimmed, "$namespaceinfo"):
 		if method != http.MethodGet {
 			return 0, "", methodNotAllowed(method)
 		}
 		return h.namespaceInfo(req)
-	case strings.EqualFold(path, "$Resources/Queues"):
+	case strings.EqualFold(trimmed, "$Resources/Queues"):
 		return h.list(ctx, req, broker.KindQueue, "", "Queues")
-	case strings.EqualFold(path, "$Resources/Topics"):
+	case strings.EqualFold(trimmed, "$Resources/Topics"):
 		return h.list(ctx, req, broker.KindTopic, "", "Topics")
 	}
 
@@ -194,7 +245,14 @@ func notFound(kind, path string) error {
 }
 
 func (h *Handler) namespaceInfo(req *request) (int, string, error) {
-	name, _, _ := strings.Cut(req.r.Host, ":")
+	name := h.Namespace
+	if name == "" {
+		if host, _, err := net.SplitHostPort(req.r.Host); err == nil {
+			name = host
+		} else {
+			name = strings.Trim(req.r.Host, "[]")
+		}
+	}
 	var w xmlWriter
 	writeEntry(&w, req.base, "$namespaceinfo", name, h.started, h.started, func(w *xmlWriter) {
 		openDescription(w, "NamespaceInfo")
@@ -265,6 +323,12 @@ func (h *Handler) put(ctx context.Context, req *request, kind broker.EntityKind,
 		if err := desc.apply(&props); err != nil {
 			return 0, "", err
 		}
+		if err := h.authorizeForward(req.r, props.ForwardTo, headerSupplementaryAuth); err != nil {
+			return 0, "", err
+		}
+		if err := h.authorizeForward(req.r, props.ForwardDeadLetteredMessagesTo, headerDLQSupplementaryAuth); err != nil {
+			return 0, "", err
+		}
 		if err := checkImmutable(kind, &existing.Properties, &props); err != nil {
 			h.broker.RecordFailure(ctx, "Update", kind, path, err)
 			return 0, "", err
@@ -285,6 +349,12 @@ func (h *Handler) put(ctx context.Context, req *request, kind broker.EntityKind,
 	}
 	props := broker.DefaultProperties(kind)
 	if err := desc.apply(&props); err != nil {
+		return 0, "", err
+	}
+	if err := h.authorizeForward(req.r, props.ForwardTo, headerSupplementaryAuth); err != nil {
+		return 0, "", err
+	}
+	if err := h.authorizeForward(req.r, props.ForwardDeadLetteredMessagesTo, headerDLQSupplementaryAuth); err != nil {
 		return 0, "", err
 	}
 	var e *broker.Entity
@@ -601,8 +671,6 @@ func (h *Handler) rule(ctx context.Context, req *request, topic, sub, name strin
 	}
 	return 0, "", methodNotAllowed(req.r.Method)
 }
-
-func sortStrings(s []string) { sort.Strings(s) }
 
 // policies returns the shared access policies of the entity at path.
 func (h *Handler) policies(path string) []auth.Policy {

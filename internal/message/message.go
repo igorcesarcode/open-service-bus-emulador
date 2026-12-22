@@ -5,12 +5,16 @@ package message
 
 import (
 	"bytes"
-	"crypto/rand"
+	crand "crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	randv2 "math/rand/v2"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -194,12 +198,54 @@ func TypeName(v any) string {
 	return fmt.Sprintf("%T", v)
 }
 
+var chachaPool = sync.Pool{
+	New: func() any {
+		var seed [32]byte
+		_, _ = crand.Read(seed[:])
+		return randv2.NewChaCha8(seed)
+	},
+}
+
+func random16() [16]byte {
+	rng := chachaPool.Get().(*randv2.ChaCha8)
+	var b [16]byte
+	binary.LittleEndian.PutUint64(b[0:8], rng.Uint64())
+	binary.LittleEndian.PutUint64(b[8:16], rng.Uint64())
+	chachaPool.Put(rng)
+	return b
+}
+
+// NewUUID returns a cryptographically random RFC 4122 version 4 UUID using
+// a pooled ChaCha8 stream seeded from crypto/rand, avoiding per-call syscalls.
+func NewUUID() [16]byte {
+	b := random16()
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return b
+}
+
+// FormatUUID formats a 16-byte UUID in canonical 8-4-4-4-12 lowercase hex.
+func FormatUUID(u [16]byte) string {
+	var buf [36]byte
+	hex.Encode(buf[0:8], u[0:4])
+	buf[8] = '-'
+	hex.Encode(buf[9:13], u[4:6])
+	buf[13] = '-'
+	hex.Encode(buf[14:18], u[6:8])
+	buf[18] = '-'
+	hex.Encode(buf[19:23], u[8:10])
+	buf[23] = '-'
+	hex.Encode(buf[24:], u[10:])
+	return string(buf[:])
+}
+
 // NewID returns a random message id of 32 hex digits, the form
 // Service Bus assigns.
 func NewID() string {
-	var b [16]byte
-	rand.Read(b[:])
-	return hex.EncodeToString(b[:])
+	b := random16()
+	var out [32]byte
+	hex.Encode(out[:], b[:])
+	return string(out[:])
 }
 
 // CustomValue converts a typed text value for an application property.
@@ -234,8 +280,11 @@ func CustomValue(typ, v string) (any, error) {
 func ParseTTL(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if n, err := strconv.ParseFloat(s, 64); err == nil {
-		if n <= 0 {
+		if math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
 			return 0, fmt.Errorf("must be positive")
+		}
+		if n > float64(math.MaxInt64)/float64(time.Second) {
+			return time.Duration(math.MaxInt64), nil
 		}
 		return time.Duration(n * float64(time.Second)), nil
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/portal/views"
@@ -120,7 +121,11 @@ func (h *Handler) registerSettings() {
 		for _, f := range files {
 			preview := string(f.Data)
 			if len(preview) > exportPreview {
-				preview = preview[:exportPreview] + "\n... (download the file for the rest)"
+				cut := exportPreview
+				for cut > 0 && exportPreview-cut < utf8.UTFMax && !utf8.RuneStart(preview[cut]) {
+					cut--
+				}
+				preview = preview[:cut] + "\n... (download the file for the rest)"
 			}
 			page.Files = append(page.Files, views.ExportFile{Name: f.Name, Size: len(f.Data), Preview: preview})
 		}

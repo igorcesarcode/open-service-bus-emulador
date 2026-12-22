@@ -58,6 +58,11 @@ type (
 func (s *Server) registerConfigTools() {
 	add(s, "export_config", "Writes the current entities, rules, policies, locks and Geo-DR pairings of every namespace as Config.json and Terraform, ready to start an emulator again or to compare with production. Messages are not included.", read,
 		func(ctx context.Context, in exportIn) (any, error) {
+			switch in.Format {
+			case "", "both", "config_json", "terraform":
+			default:
+				return nil, fmt.Errorf("unknown format %q: want config_json, terraform or both", in.Format)
+			}
 			files, err := s.opts.Emulator.Export()
 			if err != nil {
 				return nil, err
@@ -188,7 +193,7 @@ func (s *Server) applyConfig(ctx context.Context, in declIn, dryRun bool) (any, 
 		out["warnings"] = append(out["warnings"].([]string), f.String())
 	}
 	if err != nil {
-		return out, fmt.Errorf("%w (done so far: %s)", err, summarize(changes))
+		return nil, fmt.Errorf("%w (done so far: %s)", err, summarize(changes))
 	}
 	out["summary"] = summarize(changes)
 	return out, nil
@@ -226,12 +231,18 @@ func summarize(cs []server.Change) string {
 func loadDeclaration(in declIn) (*config.Config, []string, error) {
 	switch in.Format {
 	case "config_json":
+		if len(in.Files) > 0 {
+			return nil, nil, fmt.Errorf("files is only supported for terraform")
+		}
 		if in.Content == "" {
 			return nil, nil, fmt.Errorf("content is empty")
 		}
 		c, err := config.LoadJSON([]byte(in.Content))
 		return c, nil, err
 	case "terraform":
+		if in.Content != "" && len(in.Files) > 0 {
+			return nil, nil, fmt.Errorf("give content or files, not both")
+		}
 		dir, err := os.MkdirTemp("", "osb-mcp-tf-")
 		if err != nil {
 			return nil, nil, err

@@ -20,11 +20,34 @@ type literal struct{ v any }
 func (n *literal) eval(Message) (any, error) { return n.v, nil }
 
 type propRef struct {
-	scope Scope
-	name  string
+	scope     Scope
+	name      string
+	canonical string // resolved once at parse time when scope == System
+	validSys  bool
 }
 
-func (n *propRef) eval(m Message) (any, error) { return lookup(m, n.scope, n.name) }
+func newPropRef(scope Scope, name string) *propRef {
+	p := &propRef{scope: scope, name: name}
+	if scope == System {
+		p.canonical, p.validSys = SystemProperty(name)
+	}
+	return p
+}
+
+func (n *propRef) eval(m Message) (any, error) {
+	if n.scope == System {
+		if !n.validSys {
+			return nil, evalErrorf("unknown system property sys.%s", n.name)
+		}
+		v, _ := m.Property(System, n.canonical)
+		return normalize(v), nil
+	}
+	v, ok := m.Property(User, n.name)
+	if !ok {
+		return unknown, nil
+	}
+	return normalize(v), nil
+}
 
 // lookup reads a property. A missing user property is unknown; a missing
 // system property is null; an unknown system property is an error.
@@ -160,15 +183,38 @@ type existsNode struct{ prop *propRef }
 
 func (n *existsNode) eval(m Message) (any, error) {
 	if n.prop.scope == System {
-		canonical, ok := SystemProperty(n.prop.name)
-		if !ok {
+		if !n.prop.validSys {
 			return nil, evalErrorf("unknown system property sys.%s", n.prop.name)
 		}
-		_, set := m.Property(System, canonical)
+		_, set := m.Property(System, n.prop.canonical)
 		return set, nil
 	}
 	_, ok := m.Property(User, n.prop.name)
 	return ok, nil
+}
+
+type existsDynamicNode struct{ arg node }
+
+func (n *existsDynamicNode) eval(m Message) (any, error) {
+	v, err := n.arg.eval(m)
+	if err != nil {
+		return nil, err
+	}
+	name, ok := v.(string)
+	if !ok {
+		return false, nil
+	}
+	scope, prop := splitScope(name)
+	if scope == System {
+		canonical, ok := SystemProperty(prop)
+		if !ok {
+			return nil, evalErrorf("unknown system property sys.%s", prop)
+		}
+		_, set := m.Property(System, canonical)
+		return set, nil
+	}
+	_, set := m.Property(User, prop)
+	return set, nil
 }
 
 type isNullNode struct {
@@ -315,8 +361,45 @@ func equalValues(l, r any) bool {
 }
 
 type inNode struct {
-	x     node
-	items []node
+	x      node
+	items  []node
+	strSet map[string]struct{}
+	intSet map[int64]struct{}
+}
+
+func newInNode(x node, items []node) *inNode {
+	n := &inNode{x: x, items: items}
+	if len(items) < 2 {
+		return n
+	}
+	allStr, allInt := true, true
+	for _, it := range items {
+		lit, ok := it.(*literal)
+		if !ok || lit.v == nil {
+			allStr, allInt = false, false
+			break
+		}
+		switch lit.v.(type) {
+		case string:
+			allInt = false
+		case int64:
+			allStr = false
+		default:
+			allStr, allInt = false, false
+		}
+	}
+	if allStr {
+		n.strSet = make(map[string]struct{}, len(items))
+		for _, it := range items {
+			n.strSet[it.(*literal).v.(string)] = struct{}{}
+		}
+	} else if allInt {
+		n.intSet = make(map[int64]struct{}, len(items))
+		for _, it := range items {
+			n.intSet[it.(*literal).v.(int64)] = struct{}{}
+		}
+	}
+	return n
 }
 
 func (n *inNode) eval(m Message) (any, error) {
@@ -326,6 +409,24 @@ func (n *inNode) eval(m Message) (any, error) {
 	}
 	if isNull(v) {
 		return unknown, nil
+	}
+	if n.strSet != nil {
+		if s, ok := v.(string); ok {
+			_, hit := n.strSet[s]
+			return hit, nil
+		}
+		return false, nil
+	}
+	if n.intSet != nil {
+		switch v := v.(type) {
+		case int64:
+			_, hit := n.intSet[v]
+			return hit, nil
+		case float64:
+			// Fall through to exact C# float/int comparison.
+		default:
+			return false, nil
+		}
 	}
 	sawUnknown := false
 	for _, item := range n.items {
@@ -348,14 +449,142 @@ func (n *inNode) eval(m Message) (any, error) {
 	return false, nil
 }
 
+type likeKind uint8
+
+const (
+	likeDynamic likeKind = iota
+	likeAny
+	likeExact
+	likePrefix
+	likeSuffix
+	likeContains
+	likeGeneral
+)
+
 type likeNode struct {
 	x, pattern, escape node
+	kind               likeKind
+	lit                string
+	pat                string
+	esc                rune
+}
+
+func newLikeNode(x, pattern, escape node) *likeNode {
+	n := &likeNode{x: x, pattern: pattern, escape: escape, esc: -1}
+	plit, ok := pattern.(*literal)
+	if !ok {
+		return n
+	}
+	pstr, ok := plit.v.(string)
+	if !ok {
+		return n
+	}
+	var esc rune = -1
+	if escape != nil {
+		elit, ok := escape.(*literal)
+		if !ok {
+			return n
+		}
+		es, ok := elit.v.(string)
+		if !ok || utf8.RuneCountInString(es) != 1 {
+			// Invalid escape must still fail at evaluation time, not parse time.
+			return n
+		}
+		esc, _ = utf8.DecodeRuneInString(es)
+	}
+	n.pat = pstr
+	n.esc = esc
+	n.kind, n.lit = compileLike(pstr, esc)
+	return n
+}
+
+// compileLike classifies a constant LIKE pattern into fast substring checks
+// when it has no '_' wildcards or interior '%' wildcards.
+func compileLike(p string, esc rune) (likeKind, string) {
+	var (
+		hasLeadingPct  bool
+		hasTrailingPct bool
+		sawLit         bool
+		sawTrailingPct bool
+		buf            strings.Builder
+	)
+	for i := 0; i < len(p); {
+		r, w := nextRune(p, i)
+		if r == esc && i+w < len(p) {
+			if sawTrailingPct {
+				return likeGeneral, ""
+			}
+			er, ew := nextRune(p, i+w)
+			buf.WriteRune(er)
+			sawLit = true
+			i += w + ew
+			continue
+		}
+		if r == '_' {
+			return likeGeneral, ""
+		}
+		if r == '%' {
+			i += w
+			for i < len(p) && p[i] == '%' && !(esc == '%' && i+1 < len(p)) {
+				i++
+			}
+			if !sawLit {
+				hasLeadingPct = true
+			} else {
+				sawTrailingPct = true
+				hasTrailingPct = true
+			}
+			continue
+		}
+		if sawTrailingPct {
+			return likeGeneral, ""
+		}
+		buf.WriteRune(r)
+		sawLit = true
+		i += w
+	}
+	lit := buf.String()
+	switch {
+	case !sawLit:
+		if hasLeadingPct {
+			return likeAny, ""
+		}
+		return likeExact, ""
+	case hasLeadingPct && hasTrailingPct:
+		return likeContains, lit
+	case hasLeadingPct:
+		return likeSuffix, lit
+	case hasTrailingPct:
+		return likePrefix, lit
+	default:
+		return likeExact, lit
+	}
 }
 
 func (n *likeNode) eval(m Message) (any, error) {
 	v, err := n.x.eval(m)
 	if err != nil {
 		return nil, err
+	}
+	if n.kind != likeDynamic {
+		s, ok := v.(string)
+		if !ok {
+			return unknown, nil
+		}
+		switch n.kind {
+		case likeAny:
+			return true, nil
+		case likeExact:
+			return s == n.lit, nil
+		case likePrefix:
+			return strings.HasPrefix(s, n.lit), nil
+		case likeSuffix:
+			return strings.HasSuffix(s, n.lit), nil
+		case likeContains:
+			return strings.Contains(s, n.lit), nil
+		default:
+			return likeString(s, n.pat, n.esc), nil
+		}
 	}
 	pv, err := n.pattern.eval(m)
 	if err != nil {
@@ -381,46 +610,68 @@ func (n *likeNode) eval(m Message) (any, error) {
 	if !ok1 || !ok2 {
 		return unknown, nil
 	}
-	return like([]rune(s), []rune(pattern), esc), nil
+	return likeString(s, pattern, esc), nil
 }
 
-// like matches s against a LIKE pattern with % and _ wildcards. Matching
+func nextRune(s string, i int) (rune, int) {
+	if c := s[i]; c < utf8.RuneSelf {
+		return rune(c), 1
+	}
+	return utf8.DecodeRuneInString(s[i:])
+}
+
+// likeString matches s against a LIKE pattern with % and _ wildcards in
+// linear-space, worst-case O(|s|*|p|) time with zero allocations. Matching
 // is case-sensitive, like the rest of the string comparisons.
-func like(s, p []rune, esc rune) bool {
-	for len(p) > 0 {
-		c := p[0]
-		switch {
-		case c == esc && len(p) > 1:
-			if len(s) == 0 || s[0] != p[1] {
-				return false
-			}
-			s, p = s[1:], p[2:]
-		case c == '%':
-			for len(p) > 0 && p[0] == '%' {
-				p = p[1:]
-			}
-			if len(p) == 0 {
-				return true
-			}
-			for i := 0; i <= len(s); i++ {
-				if like(s[i:], p, esc) {
-					return true
+func likeString(s, p string, esc rune) bool {
+	si, pi := 0, 0
+	starP, starS := -1, 0
+	for si < len(s) {
+		if pi < len(p) {
+			pr, pw := nextRune(p, pi)
+			if pr == esc && pi+pw < len(p) {
+				er, ew := nextRune(p, pi+pw)
+				sr, sw := nextRune(s, si)
+				if sr == er {
+					si += sw
+					pi += pw + ew
+					continue
+				}
+			} else if pr == '%' {
+				pi += pw
+				for pi < len(p) && p[pi] == '%' && !(esc == '%' && pi+1 < len(p)) {
+					pi++
+				}
+				starP = pi
+				starS = si
+				continue
+			} else if pr == '_' {
+				_, sw := nextRune(s, si)
+				si += sw
+				pi += pw
+				continue
+			} else {
+				sr, sw := nextRune(s, si)
+				if sr == pr {
+					si += sw
+					pi += pw
+					continue
 				}
 			}
-			return false
-		case c == '_':
-			if len(s) == 0 {
-				return false
-			}
-			s, p = s[1:], p[1:]
-		default:
-			if len(s) == 0 || s[0] != c {
-				return false
-			}
-			s, p = s[1:], p[1:]
 		}
+		if starP >= 0 {
+			_, sw := nextRune(s, starS)
+			starS += sw
+			si = starS
+			pi = starP
+			continue
+		}
+		return false
 	}
-	return len(s) == 0
+	for pi < len(p) && p[pi] == '%' && !(esc == '%' && pi+1 < len(p)) {
+		pi++
+	}
+	return pi == len(p)
 }
 
 type unaryNode struct {
@@ -469,7 +720,7 @@ func (n *arithNode) eval(m Message) (any, error) {
 // operations wrap, integer division by zero is an error and + concatenates
 // when either operand is a string.
 func arith(op string, l, r any) (any, error) {
-	if l == unknown || r == unknown {
+	if isNull(l) || isNull(r) {
 		return unknown, nil
 	}
 	if op == "+" {
@@ -478,9 +729,6 @@ func arith(op string, l, r any) (any, error) {
 		if ls || rs {
 			return formatValue(l) + formatValue(r), nil
 		}
-	}
-	if l == nil || r == nil {
-		return unknown, nil
 	}
 	if v, ok := timeArith(op, l, r); ok {
 		return v, nil

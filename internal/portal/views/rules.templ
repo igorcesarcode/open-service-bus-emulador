@@ -1,7 +1,5 @@
 package views
 
-import "fmt"
-
 templ RulesPageView(l Layout, p RulesPage) {
 	@Page(l) {
 		<div class="crumbs">
@@ -21,7 +19,7 @@ templ RulesPageView(l Layout, p RulesPage) {
 						<td><code>{ r.Action }</code></td>
 						<td class="act">
 							<a class="cmd" href={ templ.SafeURL("/$portal/rules/edit?path=" + queryEscape(p.Path) + "&name=" + queryEscape(r.Name)) }>Edit</a>
-							<button type="button" class="small danger" hx-post="/$portal/rules/delete" hx-vals={ fmt.Sprintf(`{"path": %q, "name": %q}`, p.Path, r.Name) } hx-confirm={ "Delete rule " + r.Name + "?" } hx-target="closest tr" hx-swap="outerHTML">Delete</button>
+							<button type="button" class="small danger" hx-post="/$portal/rules/delete" hx-vals={ hxVals("path", p.Path, "name", r.Name) } hx-confirm={ "Delete rule " + r.Name + "?" } hx-target="closest tr" hx-swap="outerHTML">Delete</button>
 						</td>
 					</tr>
 				}
@@ -137,6 +135,11 @@ templ RuleFormPage(l Layout, f RuleForm) {
 				<textarea name="action" rows="2" spellcheck="false">{ f.Action }</textarea>
 				<small>Such as <code>SET region = 'eu'; REMOVE debug</code>.</small>
 			</label>
+			<label class="field">
+				<span>SQL action parameters</span>
+				<textarea name="actionParameters" rows="2" spellcheck="false">{ f.ActionParameters }</textarea>
+				<small>One <code>name = value</code> per line, for { "@name" } references in the action.</small>
+			</label>
 			<div id="validation" class="validation" aria-live="polite"></div>
 			<div class="actions">
 				<button type="submit" class="primary">Save</button>
@@ -152,4 +155,8 @@ templ Validation(ok bool, msg string) {
 	} else {
 		<span class="error">{ msg }</span>
 	}
+}
+
+templ RuleTestError(msg string) {
+	<p class="error" role="alert">{ msg }</p>
 }

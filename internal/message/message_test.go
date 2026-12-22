@@ -54,6 +54,11 @@ func TestBuildErrors(t *testing.T) {
 	for name, s := range map[string]Spec{
 		"ttl":       {TTL: "soon"},
 		"zero ttl":  {TTL: "0"},
+		"neg ttl":   {TTL: "-10"},
+		"nan ttl":   {TTL: "NaN"},
+		"inf ttl":   {TTL: "Inf"},
+		"+inf ttl":  {TTL: "+Inf"},
+		"-inf ttl":  {TTL: "-Inf"},
 		"scheduled": {Scheduled: "tomorrow"},
 		"type":      {Custom: []Prop{{"k", "complex", "v"}}},
 		"value":     {Custom: []Prop{{"k", "long", "many"}}},
@@ -86,4 +91,38 @@ func TestJsonableAndTypeName(t *testing.T) {
 	if got := Jsonable([]byte{0xab}); got != "ab" {
 		t.Errorf("Jsonable(bytes) = %v, want hex", got)
 	}
+}
+
+func TestNewUUIDAndFormatUUID(t *testing.T) {
+	u1 := NewUUID()
+	u2 := NewUUID()
+	if u1 == u2 {
+		t.Fatalf("NewUUID() returned identical values: %x", u1)
+	}
+	if u1[6]>>4 != 4 {
+		t.Errorf("UUID version = %d, want 4", u1[6]>>4)
+	}
+	if u1[8]>>6 != 2 {
+		t.Errorf("UUID variant = %b, want 10", u1[8]>>6)
+	}
+	s := FormatUUID([16]byte{0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef})
+	if want := "12345678-9abc-def0-0123-456789abcdef"; s != want {
+		t.Errorf("FormatUUID() = %q, want %q", s, want)
+	}
+}
+
+func BenchmarkNewUUID(b *testing.B) {
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = NewUUID()
+		}
+	})
+}
+
+func BenchmarkNewID(b *testing.B) {
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = NewID()
+		}
+	})
 }

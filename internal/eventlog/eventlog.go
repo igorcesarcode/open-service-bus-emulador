@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
 // New returns a logger that writes events to w.
@@ -40,7 +42,7 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	var b strings.Builder
 	b.WriteString(r.Time.Format("15:04:05.000"))
 	b.WriteByte(' ')
-	b.WriteString(r.Message)
+	b.WriteString(quote(r.Message))
 	for b.Len() < len("15:04:05.000 dead-letter ") {
 		b.WriteByte(' ')
 	}
@@ -50,7 +52,7 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	put := func(a slog.Attr) {
 		if a.Key == "entity" {
 			b.WriteByte(' ')
-			b.WriteString(a.Value.String())
+			b.WriteString(quote(a.Value.String()))
 			return
 		}
 		rest = append(rest, a)
@@ -61,7 +63,7 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 	r.Attrs(func(a slog.Attr) bool { put(a); return true })
 	for _, a := range rest {
 		b.WriteByte(' ')
-		b.WriteString(a.Key)
+		b.WriteString(quote(a.Key))
 		b.WriteByte('=')
 		b.WriteString(quote(a.Value.String()))
 	}
@@ -73,8 +75,23 @@ func (h *handler) Handle(_ context.Context, r slog.Record) error {
 }
 
 func quote(s string) string {
-	if s == "" || strings.ContainsAny(s, " \t\"=") {
-		return strconv.Quote(s)
+	if s == "" {
+		return `""`
+	}
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < 0x80 {
+			if c < 0x20 || c == 0x7f || c == ' ' || c == '"' || c == '=' {
+				return strconv.Quote(s)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return strconv.Quote(s)
+		}
+		i += size
 	}
 	return s
 }

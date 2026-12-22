@@ -2,9 +2,11 @@ package broker
 
 import (
 	"context"
-	"go.opentelemetry.io/otel/attribute"
 	"log/slog"
+	"math"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/store"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/telemetry"
@@ -23,9 +25,22 @@ const timerBatch = 500
 func (b *Broker) runTimers(ctx context.Context) {
 	defer close(b.done)
 	last := b.nowMillis()
+	timer := time.NewTimer(maxTimerSleep)
+	defer timer.Stop()
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
 	for {
-		b.nextWake.Store(0)
 		now := b.nowMillis()
+		// Never zero nextWake while sweeping: after this pass the loop sleeps
+		// no later than now+maxTimerSleep, so concurrent sends/receives with
+		// distant TTLs or locks do not re-poke the loop.
+		b.nextWake.Store(now + maxTimerSleep.Milliseconds())
+		b.forceSweep.Store(false)
+
 		next, err := b.processTimers(ctx, last, now)
 		if err != nil && ctx.Err() == nil {
 			b.log.Error("processing message timers", "err", err)
@@ -41,21 +56,52 @@ func (b *Broker) runTimers(ctx context.Context) {
 			next = idle
 		}
 		last = now
-		b.nextWake.Store(next)
 
-		wait := maxTimerSleep
-		if next > 0 {
-			wait = min(wait, time.Duration(next-b.nowMillis())*time.Millisecond)
+		now2 := b.nowMillis()
+		sleepUntil := now2 + maxTimerSleep.Milliseconds()
+		if next > 0 && next < sleepUntil {
+			sleepUntil = next
 		}
-		t := time.NewTimer(max(wait, time.Millisecond))
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-b.poke:
-		case <-t.C:
+		// Fold in any earlier deadline poked while sweeping.
+		if want := b.wantWake.Swap(math.MaxInt64); want > 0 && want < sleepUntil {
+			sleepUntil = want
 		}
-		t.Stop()
+		b.nextWake.Store(sleepUntil)
+
+		// Wait until sleepUntil, forced sweep, or cancellation. Pokes for a
+		// future deadline (> now) simply shorten the timer without running DB sweeps.
+		for {
+			if b.forceSweep.Swap(false) {
+				break
+			}
+			nowWait := b.nowMillis()
+			if sleepUntil <= nowWait {
+				break
+			}
+			wait := max(time.Duration(sleepUntil-nowWait)*time.Millisecond, time.Millisecond)
+			timer.Reset(wait)
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				goto doSweep
+			case <-b.poke:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				if b.forceSweep.Swap(false) {
+					goto doSweep
+				}
+				if want := b.wantWake.Swap(math.MaxInt64); want > 0 && want < sleepUntil {
+					sleepUntil = want
+					b.nextWake.Store(sleepUntil)
+				}
+			}
+		}
+	doSweep:
 	}
 }
 
@@ -63,105 +109,129 @@ func (b *Broker) runTimers(ctx context.Context) {
 // deadline (0 if none). Locks that lapsed after last wake their entity's
 // receivers.
 func (b *Broker) processTimers(ctx context.Context, last, now int64) (int64, error) {
-	var (
-		changed []int64
-		next    int64
-	)
-	// Most wakes find nothing due: look in a read transaction first, so
-	// that they do not take the writer.
-	var idleNext int64
-	var lapsed []int64
-	nothing := false
-	err := b.store.Read(ctx, func(tx *store.Tx) error {
-		due, err := tx.DueScheduled(now, 1)
-		if err != nil || len(due) > 0 {
-			return err
-		}
-		expired, err := tx.Expired(now, 1)
-		if err != nil || len(expired) > 0 {
-			return err
-		}
-		if lapsed, err = tx.LockLapsedEntities(last, now); err != nil {
-			return err
-		}
-		if idleNext, err = tx.NextTimer(now); err != nil {
-			return err
-		}
-		// A lapsed lock is cleared in a write, so that the message is a
-		// candidate of the index of unlocked messages again.
-		hasLapsed, err := tx.HasLapsedLocks(now)
-		nothing = !hasLapsed
-		return err
-	})
+	// Most wakes find nothing due: single payload-free, non-transactional probe.
+	probe, err := b.store.TimerProbe(ctx, now, last)
 	if err != nil {
 		return 0, err
 	}
-	if nothing {
-		b.notify(lapsed...)
-		return idleNext, nil
+	if !probe.HasDueScheduled && !probe.HasExpired && !probe.HasLapsedLocks {
+		b.notify(probe.LapsedEntities...)
+		return probe.NextTimer, nil
 	}
-	// Only a sweep that has work gets a span, so an idle emulator is quiet.
-	ctx, finish := telemetry.Operation(ctx, "broker.timers.sweep")
-	var sweepErr error
-	defer func() { finish(&sweepErr) }()
-	var nDue, nExpired, nUnlocked int
-	defer func() {
-		telemetry.SpanFromContext(ctx).SetAttributes(
-			attribute.Int("osb.timers.activated", nDue), attribute.Int("osb.timers.expired", nExpired), attribute.Int("osb.timers.locks_released", nUnlocked))
-		telemetry.Add(ctx, telemetry.MessagesScheduled, int64(nDue), attribute.String("event", "activated"))
-		telemetry.Add(ctx, telemetry.LocksExpired, int64(nUnlocked))
-	}()
+
+	var (
+		nDue, nExpired, nUnlocked int
+		sweepErr                  error
+	)
+	if telemetry.Enabled() {
+		var finish func(*error)
+		ctx, finish = telemetry.Operation(ctx, "broker.timers.sweep")
+		defer func() {
+			telemetry.SpanFromContext(ctx).SetAttributes(
+				attribute.Int("osb.timers.activated", nDue),
+				attribute.Int("osb.timers.expired", nExpired),
+				attribute.Int("osb.timers.locks_released", nUnlocked))
+			telemetry.Add(ctx, telemetry.MessagesScheduled, int64(nDue), attribute.String("event", "activated"))
+			telemetry.Add(ctx, telemetry.LocksExpired, int64(nUnlocked))
+			finish(&sweepErr)
+		}()
+	}
+
+	var (
+		changed    []int64
+		next       int64
+		minTimerAt int64
+	)
 	for {
 		more := false
-		entities := b.entitySnapshot()
+		rt := b.routes.Load()
 		err := b.store.Write(ctx, func(tx *store.Tx) error {
-			due, err := tx.DueScheduled(now, timerBatch)
+			// 1. Activate due scheduled messages (header-only + chunked UPDATE).
+			due, err := tx.DueScheduledHeaders(now, timerBatch)
 			if err != nil {
 				return err
 			}
-			for _, m := range due {
-				m.State = store.StateActive
-				if err := tx.ActivateMessage(m); err != nil {
-					return err
-				}
-				if b.eventsOn() {
-					if e := entities[m.EntityID]; e != nil {
-						b.emit(tx, "activate", storedAttrs(e, m)...)
+			if len(due) > 0 {
+				ids := make([]int64, len(due))
+				for i, m := range due {
+					ids[i] = m.ID
+					if b.eventsOn() && rt != nil {
+						if e := rt.byID[m.EntityID]; e != nil {
+							b.emit(tx, "activate", storedAttrs(e, m)...)
+						}
 					}
+					changed = appendUniqueID(changed, m.EntityID)
 				}
-				changed = append(changed, m.EntityID)
-			}
-			expired, err := tx.Expired(now, timerBatch)
-			if err != nil {
-				return err
-			}
-			for _, m := range expired {
-				e := entities[m.EntityID]
-				if e == nil {
-					// The entity was deleted concurrently.
-					if err := tx.DeleteMessage(m.ID); err != nil {
-						return err
-					}
-					continue
-				}
-				if err := b.expire(tx, e, m, &changed); err != nil {
+				if err := tx.ActivateMessages(ids); err != nil {
 					return err
 				}
 			}
+
+			// 2. Release lapsed locks and dead-letter any that reached MaxDeliveryCount.
 			lapsed, err := tx.LockLapsedEntities(last, now)
 			if err != nil {
 				return err
 			}
-			changed = append(changed, lapsed...)
+			for _, id := range lapsed {
+				changed = appendUniqueID(changed, id)
+			}
 			// After LockLapsedEntities, which looks at the locks this clears.
 			released, n, err := tx.ReleaseLapsedLocks(now, timerBatch)
 			if err != nil {
 				return err
 			}
-			changed = append(changed, released...)
-			if n > 0 {
+			for _, id := range released {
+				changed = appendUniqueID(changed, id)
+				if err := b.deadLetterLapsedMaxDelivery(tx, rt, id, now, &changed, &minTimerAt); err != nil {
+					return err
+				}
+			}
+			if n > 0 && b.eventsOn() {
 				b.emit(tx, "lock-expired", slog.Int("count", n))
 			}
+
+			// 3. Expire unlocked messages past TTL (header-only + chunked DELETE;
+			// fetch payload on demand ONLY for entities with DeadLetteringOnMessageExpiration).
+			expired, err := tx.ExpiredHeaders(now, timerBatch)
+			if err != nil {
+				return err
+			}
+			if len(expired) > 0 {
+				var deleteIDs []int64
+				for _, m := range expired {
+					var e *Entity
+					if rt != nil {
+						e = rt.byID[m.EntityID]
+					}
+					if e == nil {
+						deleteIDs = append(deleteIDs, m.ID)
+						continue
+					}
+					if !e.Properties.DeadLetteringOnMessageExpiration {
+						if b.eventsOn() {
+							b.emit(tx, "expire", storedAttrs(e, m)...)
+						}
+						if telemetry.Enabled() {
+							telemetry.Add(context.Background(), telemetry.MessagesExpired, 1, telemetry.Entity(e.DisplayPath()))
+						}
+						deleteIDs = append(deleteIDs, m.ID)
+						continue
+					}
+					m.Payload, err = tx.MessagePayload(m.ID)
+					if err != nil {
+						return err
+					}
+					if err := b.expire(tx, e, m, &changed, &minTimerAt); err != nil {
+						return err
+					}
+				}
+				if len(deleteIDs) > 0 {
+					if err := tx.DeleteMessages(deleteIDs); err != nil {
+						return err
+					}
+				}
+			}
+
 			nDue += len(due)
 			nExpired += len(expired)
 			nUnlocked += n
@@ -178,6 +248,9 @@ func (b *Broker) processTimers(ctx context.Context, last, now int64) (int64, err
 		b.notify(changed...)
 		changed = changed[:0]
 		if !more {
+			if minTimerAt > 0 && (next == 0 || minTimerAt < next) {
+				next = minTimerAt
+			}
 			return next, nil
 		}
 	}
