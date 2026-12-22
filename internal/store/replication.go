@@ -50,22 +50,23 @@ func (s *Store) ApplyBatch(ctx context.Context, stmts []Stmt) error {
 	s.repMu.Lock()
 	defer s.repMu.Unlock()
 
-	if _, err := s.wconn.execID(stmtBeginImmediate); err != nil {
+	if err := s.wconn.execNoArgs(stmtBeginImmediate); err != nil {
 		return fmt.Errorf("store: begin: %w", err)
 	}
 	for _, st := range stmts {
-		ps, err := s.wconn.dynStmt(st.Query)
-		if err != nil {
-			s.wconn.execID(stmtRollback)
-			return fmt.Errorf("store: replaying %q: %w", firstLine(st.Query), err)
+		var err error
+		if id, ok := stmtBySQL[st.Query]; ok {
+			_, err = s.wconn.execID(id, st.Args...)
+		} else {
+			_, err = s.wconn.execDyn(true, st.Query, st.Args...)
 		}
-		if _, err := ps.Exec(st.Args...); err != nil {
-			s.wconn.execID(stmtRollback)
+		if err != nil {
+			_ = s.wconn.execNoArgs(stmtRollback)
 			return fmt.Errorf("store: replaying %q: %w", firstLine(st.Query), err)
 		}
 	}
-	if _, err := s.wconn.execID(stmtCommit); err != nil {
-		s.wconn.execID(stmtRollback)
+	if err := s.wconn.execNoArgs(stmtCommit); err != nil {
+		_ = s.wconn.execNoArgs(stmtRollback)
 		return fmt.Errorf("store: commit: %w", err)
 	}
 	s.cache.invalidateForReplay()
@@ -106,17 +107,17 @@ func (s *Store) resetLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.wconn.execID(stmtBeginImmediate); err != nil {
+	if err := s.wconn.execNoArgs(stmtBeginImmediate); err != nil {
 		return err
 	}
 	for _, n := range names {
 		if _, err := s.wconn.conn.ExecContext(ctx, `DELETE FROM "`+n+`"`); err != nil {
-			s.wconn.execID(stmtRollback)
+			_ = s.wconn.execNoArgs(stmtRollback)
 			return err
 		}
 	}
-	if _, err := s.wconn.execID(stmtCommit); err != nil {
-		s.wconn.execID(stmtRollback)
+	if err := s.wconn.execNoArgs(stmtCommit); err != nil {
+		_ = s.wconn.execNoArgs(stmtRollback)
 		return err
 	}
 	s.cache.invalidateForReplay()
@@ -138,13 +139,13 @@ func (s *Store) CopyTo(ctx context.Context, dst *Store, after func()) error {
 	if err != nil {
 		return err
 	}
-	if _, err := dst.wconn.execID(stmtBeginImmediate); err != nil {
+	if err := dst.wconn.execNoArgs(stmtBeginImmediate); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			dst.wconn.execID(stmtRollback)
+			_ = dst.wconn.execNoArgs(stmtRollback)
 		}
 	}()
 	// Rows reference their entities or messages, which may be copied later.
@@ -156,7 +157,7 @@ func (s *Store) CopyTo(ctx context.Context, dst *Store, after func()) error {
 			return fmt.Errorf("store: copying %s: %w", name, err)
 		}
 	}
-	if _, err := dst.wconn.execID(stmtCommit); err != nil {
+	if err := dst.wconn.execNoArgs(stmtCommit); err != nil {
 		return err
 	}
 	committed = true

@@ -1,30 +1,37 @@
 package store
 
-import (
-	"database/sql"
-	"errors"
-)
-
 // Setting returns the value saved under key, or "" when there is none.
 func (t *Tx) Setting(key string) (string, error) {
-	row, err := t.queryRowID(stmtSelectSetting, key)
+	h, err := t.ensureConn()
 	if err != nil {
 		return "", err
 	}
-	var v string
-	err = row.Scan(&v)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	nv := h.prepNV(1)
+	nv[0].Value = key
+	found, err := h.queryOneRow(stmtSelectSetting, 1, 1)
+	if err != nil || !found {
+		return "", err
 	}
-	return v, err
+	v := asString(h.scanVals[0])
+	h.clearScanVals(1)
+	return v, nil
 }
 
 // SetSetting saves value under key; an empty value removes the key.
 func (t *Tx) SetSetting(key, value string) error {
-	if value == "" {
-		_, err := t.execID(stmtDeleteSetting, key)
+	h, err := t.ensureConn()
+	if err != nil {
 		return err
 	}
-	_, err := t.execID(stmtSetSetting, key, value)
+	if value == "" {
+		nv := h.prepNV(1)
+		nv[0].Value = key
+		_, err = t.execPrepared(h, stmtDeleteSetting, 1)
+		return err
+	}
+	nv := h.prepNV(2)
+	nv[0].Value = key
+	nv[1].Value = value
+	_, err = t.execPrepared(h, stmtSetSetting, 2)
 	return err
 }

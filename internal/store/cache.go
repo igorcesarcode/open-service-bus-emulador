@@ -170,6 +170,15 @@ type lockOp struct {
 	now         int64
 }
 
+// Cache dirty bitmask flags set on ApplyBatch / resetLocked so caches rebuild
+// lazily from s.wconn under s.repMu without slowing down replica replay.
+const (
+	dirtyStats uint32 = 1 << iota
+	dirtySeqs
+	dirtyLocks
+	dirtyAll = dirtyStats | dirtySeqs | dirtyLocks
+)
+
 // storeCache holds committed in-memory stats, sequence counters, parent links,
 // lock metadata, and earliest message lock expiry.
 type storeCache struct {
@@ -181,14 +190,18 @@ type storeCache struct {
 	locksByID     map[int64]tokenKey
 	locksComplete bool
 
-	// dirty flags are set on ApplyBatch (replica replay) so caches rebuild
-	// lazily on demand without slowing down statement replay.
-	statsDirty atomic.Bool
-	seqsDirty  atomic.Bool
+	// dirty holds a bitmask of dirtyStats|dirtySeqs|dirtyLocks set after
+	// ApplyBatch/resetLocked. Reloads always execute on s.wconn under s.repMu.
+	dirty atomic.Uint32
 
-	// minLocked is the earliest known messages.locked_until > 0, 0 if none,
-	// or 1 if unknown and SQL should be probed once.
+	// minLocked is a lower bound on the earliest committed messages.locked_until > 0,
+	// 0 if no locks exist, or 1 if unknown and SQL should be probed once.
+	// lockEpoch is monotonically bumped under minLockMu whenever a commit sets a
+	// lock, ApplyBatch invalidates caches, or locks are reloaded, preventing stale
+	// reader snapshots from advancing minLocked over a newer concurrent lock (ABA).
+	minLockMu sync.Mutex
 	minLocked atomic.Int64
+	lockEpoch atomic.Uint64
 }
 
 func (c *storeCache) initMaps() {
@@ -201,14 +214,29 @@ func (c *storeCache) initMaps() {
 }
 
 func (c *storeCache) invalidateForReplay() {
-	c.statsDirty.Store(true)
-	c.seqsDirty.Store(true)
+	c.dirty.Store(dirtyAll)
+	c.minLockMu.Lock()
+	c.lockEpoch.Add(1)
 	c.minLocked.Store(1)
+	c.minLockMu.Unlock()
 	c.mu.Lock()
 	clear(c.locks)
 	clear(c.locksByID)
 	c.locksComplete = false
 	c.mu.Unlock()
+}
+
+// tryAdvanceMinLocked updates minLocked from a SQL probe result only if
+// lockEpoch has not changed since before the reader's SQLite snapshot was taken.
+func (c *storeCache) tryAdvanceMinLocked(epoch uint64, actualMin int64) {
+	c.minLockMu.Lock()
+	if c.lockEpoch.Load() == epoch {
+		cur := c.minLocked.Load()
+		if cur == 1 || actualMin == 0 || (cur > 0 && actualMin > cur) {
+			c.minLocked.Store(actualMin)
+		}
+	}
+	c.minLockMu.Unlock()
 }
 
 func (c *storeCache) applyLockOpLocked(op lockOp) {
@@ -259,215 +287,166 @@ func (c *storeCache) applyLockOpLocked(op lockOp) {
 }
 
 func (c *storeCache) loadFromConn(h *connHandle) error {
-	stats := make(map[int64]*entityStat)
-	parents := make(map[int64]int64)
-	seqs := make(map[int64]int64)
-	locks := make(map[tokenKey]*lockEntry)
-	locksByID := make(map[int64]tokenKey)
-	locksComplete := true
-
-	if err := h.ensureOpen(); err != nil {
-		return err
-	}
-
-	// 1. Entities: parent links & next_seq.
-	rows, err := h.conn.QueryContext(bgCtx, `SELECT id, COALESCE(parent_id, 0), next_seq FROM entities`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id, parentID, nextSeq int64
-		if err := rows.Scan(&id, &parentID, &nextSeq); err != nil {
-			rows.Close()
-			return err
-		}
-		if parentID != 0 {
-			parents[id] = parentID
-		}
-		seqs[id] = nextSeq
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	// 2. Single GROUP BY scan for message counts & payload sizes.
-	rows, err = h.conn.QueryContext(bgCtx, `SELECT entity_id, subqueue, state, COUNT(*),
-		COALESCE(SUM(CASE WHEN blob_size > 0 THEN blob_size ELSE LENGTH(payload) END), 0)
-		FROM messages GROUP BY entity_id, subqueue, state`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var eid, n, sz int64
-		var sq, st int
-		if err := rows.Scan(&eid, &sq, &st, &n, &sz); err != nil {
-			rows.Close()
-			return err
-		}
-		es := stats[eid]
-		if es == nil {
-			es = &entityStat{}
-			stats[eid] = es
-		}
-		es.add(sq, st, n, sz)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	// 3. Earliest message lock expiry.
-	var minLock int64
-	if err := h.conn.QueryRowContext(bgCtx, `SELECT COALESCE(MIN(locked_until), 0) FROM messages INDEXED BY messages_locked WHERE locked_until > 0`).Scan(&minLock); err != nil {
-		return err
-	}
-
-	// 4. Existing active locks (only rows with lock_token IS NOT NULL).
-	rows, err = h.conn.QueryContext(bgCtx, `SELECT id, entity_id, subqueue, seq, state,
-		session_id, message_id, enqueued_at, visible_at, expires_at, delivery_count,
-		lock_token, locked_until, dead_letter_source, partition,
-		CASE WHEN blob_size > 0 THEN blob_size ELSE LENGTH(payload) END, blob_size
-		FROM messages WHERE lock_token IS NOT NULL`)
-	if err != nil {
-		return err
-	}
-	var sid, mid, dls sql.NullString
-	var tok sql.RawBytes
-	for rows.Next() {
-		var e lockEntry
-		var blobSize int64
-		if err := rows.Scan(&e.id, &e.entityID, &e.subqueue, &e.seq, &e.state,
-			&sid, &mid, &e.enqueuedAt, &e.visibleAt, &e.expiresAt, &e.delivery,
-			&tok, &e.lockedUntil, &dls, &e.partition, &e.payloadLen, &blobSize); err != nil {
-			rows.Close()
-			return err
-		}
-		tk, ok := makeTokenKey(tok)
-		if !ok {
-			locksComplete = false
-			continue
-		}
-		e.sessionID = sid.String
-		e.messageID = mid.String
-		e.dlSource = dls.String
-		e.token = tk
-		e.hasBlob = blobSize > 0
-		cp := e
-		locks[tk] = &cp
-		locksByID[cp.id] = tk
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-
-	c.mu.Lock()
-	c.stats = stats
-	c.parents = parents
-	c.seqs = seqs
-	c.locks = locks
-	c.locksByID = locksByID
-	c.locksComplete = locksComplete
-	c.mu.Unlock()
-	c.statsDirty.Store(false)
-	c.seqsDirty.Store(false)
-	c.minLocked.Store(minLock)
-	return nil
+	c.dirty.Store(dirtyAll)
+	return c.reloadDirtyLocked(h, dirtyAll)
 }
 
-// reloadStatsFromConn rebuilds stats & parents after ApplyBatch without holding c.mu during SQL.
-func (c *storeCache) reloadStatsFromConn(h *connHandle) error {
-	if err := h.ensureOpen(); err != nil {
+// reloadDirtyLocked rebuilds any requested dirty cache subsets from wconn.
+// Caller MUST hold Store.repMu with no uncommitted write transaction open on wconn.
+func (c *storeCache) reloadDirtyLocked(wconn *connHandle, mask uint32) error {
+	need := c.dirty.Load() & mask
+	if need == 0 {
+		return nil
+	}
+	if err := wconn.ensureOpen(); err != nil {
 		return err
 	}
-	stats := make(map[int64]*entityStat)
-	parents := make(map[int64]int64)
 
-	rows, err := h.conn.QueryContext(bgCtx, `SELECT id, COALESCE(parent_id, 0) FROM entities`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id, pid int64
-		if err := rows.Scan(&id, &pid); err != nil {
+	var (
+		stats         map[int64]*entityStat
+		parents       map[int64]int64
+		seqs          map[int64]int64
+		locks         map[tokenKey]*lockEntry
+		locksByID     map[int64]tokenKey
+		locksComplete bool
+		minLock       int64
+	)
+
+	// Entities query covers parents (for dirtyStats) and/or next_seq (for dirtySeqs).
+	if need&(dirtyStats|dirtySeqs) != 0 {
+		if need&dirtyStats != 0 {
+			parents = make(map[int64]int64)
+		}
+		if need&dirtySeqs != 0 {
+			seqs = make(map[int64]int64)
+		}
+		rows, err := wconn.conn.QueryContext(bgCtx, `SELECT id, COALESCE(parent_id, 0), next_seq FROM entities`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id, parentID, nextSeq int64
+			if err := rows.Scan(&id, &parentID, &nextSeq); err != nil {
+				rows.Close()
+				return err
+			}
+			if parents != nil && parentID != 0 {
+				parents[id] = parentID
+			}
+			if seqs != nil {
+				seqs[id] = nextSeq
+			}
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return err
 		}
-		if pid != 0 {
-			parents[id] = pid
-		}
-	}
-	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
 	}
-	rows.Close()
 
-	rows, err = h.conn.QueryContext(bgCtx, `SELECT entity_id, subqueue, state, COUNT(*),
-		COALESCE(SUM(CASE WHEN blob_size > 0 THEN blob_size ELSE LENGTH(payload) END), 0)
-		FROM messages GROUP BY entity_id, subqueue, state`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var eid, n, sz int64
-		var sq, st int
-		if err := rows.Scan(&eid, &sq, &st, &n, &sz); err != nil {
+	if need&dirtyStats != 0 {
+		stats = make(map[int64]*entityStat)
+		rows, err := wconn.conn.QueryContext(bgCtx, `SELECT entity_id, subqueue, state, COUNT(*),
+			COALESCE(SUM(CASE WHEN blob_size > 0 THEN blob_size ELSE LENGTH(payload) END), 0)
+			FROM messages GROUP BY entity_id, subqueue, state`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var eid, n, sz int64
+			var sq, st int
+			if err := rows.Scan(&eid, &sq, &st, &n, &sz); err != nil {
+				rows.Close()
+				return err
+			}
+			es := stats[eid]
+			if es == nil {
+				es = &entityStat{}
+				stats[eid] = es
+			}
+			es.add(sq, st, n, sz)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return err
 		}
-		es := stats[eid]
-		if es == nil {
-			es = &entityStat{}
-			stats[eid] = es
-		}
-		es.add(sq, st, n, sz)
-	}
-	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
 	}
-	rows.Close()
+
+	if need&dirtyLocks != 0 {
+		locks = make(map[tokenKey]*lockEntry)
+		locksByID = make(map[int64]tokenKey)
+		locksComplete = true
+
+		if err := wconn.conn.QueryRowContext(bgCtx,
+			`SELECT COALESCE(MIN(locked_until), 0) FROM messages INDEXED BY messages_locked WHERE locked_until > 0`,
+		).Scan(&minLock); err != nil {
+			return err
+		}
+
+		rows, err := wconn.conn.QueryContext(bgCtx, `SELECT id, entity_id, subqueue, seq, state,
+			session_id, message_id, enqueued_at, visible_at, expires_at, delivery_count,
+			lock_token, locked_until, dead_letter_source, partition,
+			CASE WHEN blob_size > 0 THEN blob_size ELSE LENGTH(payload) END, blob_size
+			FROM messages WHERE lock_token IS NOT NULL`)
+		if err != nil {
+			return err
+		}
+		var sid, mid, dls sql.NullString
+		var tok sql.RawBytes
+		for rows.Next() {
+			var e lockEntry
+			var blobSize int64
+			if err := rows.Scan(&e.id, &e.entityID, &e.subqueue, &e.seq, &e.state,
+				&sid, &mid, &e.enqueuedAt, &e.visibleAt, &e.expiresAt, &e.delivery,
+				&tok, &e.lockedUntil, &dls, &e.partition, &e.payloadLen, &blobSize); err != nil {
+				rows.Close()
+				return err
+			}
+			tk, ok := makeTokenKey(tok)
+			if !ok {
+				locksComplete = false
+				continue
+			}
+			e.sessionID = sid.String
+			e.messageID = mid.String
+			e.dlSource = dls.String
+			e.token = tk
+			e.hasBlob = blobSize > 0
+			cp := e
+			locks[tk] = &cp
+			locksByID[cp.id] = tk
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+	}
 
 	c.mu.Lock()
-	c.stats = stats
-	c.parents = parents
+	if need&dirtyStats != 0 {
+		c.stats = stats
+		c.parents = parents
+	}
+	if need&dirtySeqs != 0 {
+		c.seqs = seqs
+	}
+	if need&dirtyLocks != 0 {
+		c.locks = locks
+		c.locksByID = locksByID
+		c.locksComplete = locksComplete
+	}
 	c.mu.Unlock()
-	c.statsDirty.Store(false)
-	return nil
-}
 
-func (c *storeCache) reloadSeqsFromConn(h *connHandle) error {
-	if err := h.ensureOpen(); err != nil {
-		return err
+	if need&dirtyLocks != 0 {
+		c.minLockMu.Lock()
+		c.lockEpoch.Add(1)
+		c.minLocked.Store(minLock)
+		c.minLockMu.Unlock()
 	}
-	seqs := make(map[int64]int64)
-	rows, err := h.conn.QueryContext(bgCtx, `SELECT id, next_seq FROM entities`)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id, nextSeq int64
-		if err := rows.Scan(&id, &nextSeq); err != nil {
-			rows.Close()
-			return err
-		}
-		seqs[id] = nextSeq
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
 
-	c.mu.Lock()
-	c.seqs = seqs
-	c.mu.Unlock()
-	c.seqsDirty.Store(false)
+	c.dirty.And(^need)
 	return nil
 }
 
@@ -496,10 +475,16 @@ type txDelta struct {
 	seqExtra map[int64]seqEntry
 
 	parentAdd map[int64]int64
-	deleted   []int64
-	lockOps   []lockOp
-	minLock   int64
-	resetMin  bool // set when locks were released/deleted/unlocked and minLocked may rise
+	// cleared records entity IDs whose pre-tx committed cache state MUST always
+	// be wiped in commit() before applying new deltas (never removed on recreate
+	// when SQLite reuses a deleted rowid).
+	cleared []int64
+	// liveDeleted tracks entities that are currently deleted (removed on
+	// InsertEntity recreate) for intra-tx lookups and flushSeqs.
+	liveDeleted []int64
+	lockOps     []lockOp
+	minLock     int64
+	resetMin    bool // set when locks were released/deleted/unlocked and minLocked may rise
 
 	// known caches msgMeta for rows read/inserted in this Tx.
 	knownArr [8]msgMeta
@@ -527,7 +512,8 @@ func (d *txDelta) reset() {
 	if len(d.parentAdd) > 0 {
 		clear(d.parentAdd)
 	}
-	d.deleted = d.deleted[:0]
+	d.cleared = d.cleared[:0]
+	d.liveDeleted = d.liveDeleted[:0]
 	if len(d.lockOps) > 0 {
 		clear(d.lockOps)
 		d.lockOps = d.lockOps[:0]
@@ -592,12 +578,16 @@ func (d *txDelta) getSeq(entityID int64) (int64, bool) {
 }
 
 func (d *txDelta) isDeleted(entityID int64) bool {
-	return slices.Contains(d.deleted, entityID)
+	return slices.Contains(d.liveDeleted, entityID)
 }
 
-func (d *txDelta) markDeleted(entityID int64) {
-	if !slices.Contains(d.deleted, entityID) {
-		d.deleted = append(d.deleted, entityID)
+func (d *txDelta) isCleared(entityID int64) bool {
+	return slices.Contains(d.cleared, entityID)
+}
+
+func (d *txDelta) clearEntityDelta(entityID int64) {
+	if !slices.Contains(d.cleared, entityID) {
+		d.cleared = append(d.cleared, entityID)
 	}
 	if d.statID == entityID {
 		d.statID = 0
@@ -610,7 +600,35 @@ func (d *txDelta) markDeleted(entityID int64) {
 		d.seqDirty = false
 	}
 	delete(d.seqExtra, entityID)
+	delete(d.parentAdd, entityID)
+	// Also prune cached message metadata for this entity in case SQLite reuses rowids.
+	for i := 0; i < d.knownLen; {
+		if d.knownArr[i].entityID == entityID {
+			d.knownArr[i] = d.knownArr[d.knownLen-1]
+			d.knownLen--
+		} else {
+			i++
+		}
+	}
+	for id, m := range d.knownMap {
+		if m.entityID == entityID {
+			delete(d.knownMap, id)
+		}
+	}
+}
+
+func (d *txDelta) markDeleted(entityID int64) {
+	d.clearEntityDelta(entityID)
+	if !slices.Contains(d.liveDeleted, entityID) {
+		d.liveDeleted = append(d.liveDeleted, entityID)
+	}
 	d.lockOps = append(d.lockOps, lockOp{kind: lockOpDelEntity, entityID: entityID})
+}
+
+func (d *txDelta) markCreated(entityID int64) {
+	if idx := slices.Index(d.liveDeleted, entityID); idx >= 0 {
+		d.liveDeleted = slices.Delete(d.liveDeleted, idx, idx+1)
+	}
 }
 
 func (d *txDelta) addParent(id, parentID int64) {
@@ -669,8 +687,18 @@ func (d *txDelta) forgetKnown(id int64) {
 }
 
 func (d *txDelta) mergeInto(g *txDelta) {
-	for _, eid := range d.deleted {
-		g.markDeleted(eid)
+	// First wipe any prior group state for entities deleted (even if recreated) in d.
+	// d.lockOps already contains lockOpDelEntity in chronological order before any
+	// post-recreate lockOps, so we don't emit a duplicate lockOpDelEntity here.
+	for _, eid := range d.cleared {
+		g.clearEntityDelta(eid)
+		if d.isDeleted(eid) {
+			if !slices.Contains(g.liveDeleted, eid) {
+				g.liveDeleted = append(g.liveDeleted, eid)
+			}
+		} else {
+			g.markCreated(eid)
+		}
 	}
 	if d.statID != 0 {
 		if g.statID == 0 || g.statID == d.statID {
@@ -705,15 +733,11 @@ func (d *txDelta) mergeInto(g *txDelta) {
 		}
 	}
 	if d.seqID != 0 {
-		if idx := slices.Index(g.deleted, d.seqID); idx >= 0 {
-			g.deleted = slices.Delete(g.deleted, idx, idx+1)
-		}
+		g.markCreated(d.seqID)
 		g.setSeq(d.seqID, d.seqVal, d.seqDirty)
 	}
 	for eid, se := range d.seqExtra {
-		if idx := slices.Index(g.deleted, eid); idx >= 0 {
-			g.deleted = slices.Delete(g.deleted, idx, idx+1)
-		}
+		g.markCreated(eid)
 		g.setSeq(eid, se.next, se.dirty)
 	}
 	for id, pid := range d.parentAdd {
@@ -734,7 +758,10 @@ func (d *txDelta) flushSeqs(h *connHandle, rec bool) ([]Stmt, error) {
 		if d.isDeleted(eid) {
 			return nil
 		}
-		if _, err := h.execID(stmtUpdateNextSeq, next, eid); err != nil {
+		nv := h.prepNV(2)
+		nv[0].Value = next
+		nv[1].Value = eid
+		if _, err := h.execPreparedNV(stmtUpdateNextSeq, 2); err != nil {
 			return err
 		}
 		if rec {
@@ -758,17 +785,20 @@ func (d *txDelta) flushSeqs(h *connHandle, rec bool) ([]Stmt, error) {
 }
 
 // commit applies the delta atomically to Store.cache after SQLite COMMIT.
+// Caller holds Store.repMu.
 func (d *txDelta) commit(c *storeCache) {
 	hasWork := d.statID != 0 || len(d.statExtra) > 0 ||
 		d.seqID != 0 || len(d.seqExtra) > 0 ||
-		len(d.parentAdd) > 0 || len(d.deleted) > 0 || len(d.lockOps) > 0
+		len(d.parentAdd) > 0 || len(d.cleared) > 0 || len(d.lockOps) > 0
 	if hasWork {
 		c.mu.Lock()
-		for _, eid := range d.deleted {
+		// Wipe pre-tx committed state for every deleted entity (even if recreated
+		// with a reused rowid in the same tx/group) BEFORE applying new deltas.
+		for _, eid := range d.cleared {
 			delete(c.stats, eid)
 			delete(c.seqs, eid)
 			delete(c.parents, eid)
-			// Also remove any children cascaded by FK ON DELETE CASCADE.
+			// Also remove any pre-tx children cascaded by FK ON DELETE CASCADE.
 			for child, parent := range c.parents {
 				if parent == eid {
 					delete(c.stats, child)
@@ -808,18 +838,18 @@ func (d *txDelta) commit(c *storeCache) {
 		}
 		c.mu.Unlock()
 	}
-	if d.resetMin {
-		c.minLocked.Store(1)
-	} else if d.minLock > 0 {
-		for {
+	if d.resetMin || d.minLock > 0 {
+		c.minLockMu.Lock()
+		c.lockEpoch.Add(1)
+		if d.resetMin {
+			c.minLocked.Store(1)
+		} else {
 			cur := c.minLocked.Load()
-			if cur > 0 && cur <= d.minLock {
-				break
-			}
-			if c.minLocked.CompareAndSwap(cur, d.minLock) {
-				break
+			if cur == 0 || d.minLock < cur {
+				c.minLocked.Store(d.minLock)
 			}
 		}
+		c.minLockMu.Unlock()
 	}
 }
 

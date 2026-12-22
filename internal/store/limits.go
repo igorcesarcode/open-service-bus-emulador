@@ -1,9 +1,10 @@
 package store
 
 import (
-	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -28,12 +29,8 @@ func (t *Tx) EntitySize(entityID int64) (int64, error) {
 // FastEntitySize returns the committed payload bytes stored for entityID
 // directly from the in-memory stats cache without opening a database tx.
 func (s *Store) FastEntitySize(entityID int64) (int64, error) {
-	if s.cache.statsDirty.Load() {
-		if err := s.readOne(bgCtx, func(h *connHandle) error {
-			return s.cache.reloadStatsFromConn(h)
-		}); err != nil {
-			return 0, err
-		}
+	if err := s.ensureCacheClean(dirtyStats); err != nil {
+		return 0, err
 	}
 	s.cache.mu.RLock()
 	es := s.cache.stats[entityID]
@@ -49,7 +46,16 @@ func (s *Store) FastEntitySize(entityID int64) (int64, error) {
 // reports whether the id was recorded after since, making the message a
 // duplicate; duplicates leave the original record unchanged.
 func (t *Tx) RecordMessageID(entityID int64, messageID string, now, since int64) (bool, error) {
-	res, err := t.execID(stmtRecordMessageID, entityID, messageID, now, since)
+	h, err := t.ensureConn()
+	if err != nil {
+		return false, err
+	}
+	nv := h.prepNV(4)
+	nv[0].Value = entityID
+	nv[1].Value = messageID
+	nv[2].Value = now
+	nv[3].Value = since
+	res, err := t.execPrepared(h, stmtRecordMessageID, 4)
 	if isForeignKeyError(err) {
 		return false, fmt.Errorf("%w: %d", ErrEntityGone, entityID)
 	}
@@ -65,28 +71,36 @@ func (t *Tx) RecordMessageID(entityID int64, messageID string, now, since int64)
 // repeat it until it returns less than limit, a batch per transaction, so
 // that the writer is not held for long.
 func (t *Tx) PurgeMessageIDs(entityID, until int64, limit int) (int, error) {
-	// Covering index duplicates_seen(entity_id, seen_at, message_id) yields
-	// the oldest message_ids with zero table lookups and no temp B-tree.
-	rows, err := t.queryID(stmtSelectPurgeDuplicates, entityID, until, limit)
+	h, err := t.ensureConn()
 	if err != nil {
 		return 0, err
 	}
+	// Covering index duplicates_seen(entity_id, seen_at, message_id) yields
+	// the oldest message_ids with zero table lookups and no temp B-tree.
+	nv := h.prepNV(3)
+	nv[0].Value = entityID
+	nv[1].Value = until
+	nv[2].Value = int64(limit)
 	var ids []string
-	for rows.Next() {
-		var mid string
-		if err := rows.Scan(&mid); err != nil {
-			rows.Close()
-			return 0, err
+	err = h.queryRaw(stmtSelectPurgeDuplicates, 3, func(rows driver.Rows) error {
+		vals := h.prepScanVals(1)
+		defer h.clearScanVals(1)
+		for {
+			if err := rows.Next(vals); err == io.EOF {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			ids = append(ids, asString(vals[0]))
 		}
-		ids = append(ids, mid)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+	})
+	if err != nil {
 		return 0, err
 	}
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	var args []any
+	eidVal := driver.Value(entityID)
 	rem := ids
 	for len(rem) > 0 {
 		var (
@@ -101,26 +115,21 @@ func (t *Tx) PurgeMessageIDs(entityID, until int64, limit int) (int, error) {
 		case len(rem) >= 4:
 			n, sid = 4, stmtDeleteDuplicates4
 		default:
-			if _, err := t.execID(stmtDeleteDuplicate, entityID, rem[0]); err != nil {
+			nv := h.prepNV(2)
+			nv[0].Value = eidVal
+			nv[1].Value = rem[0]
+			if _, err := t.execPrepared(h, stmtDeleteDuplicate, 2); err != nil {
 				return 0, err
 			}
 			rem = rem[1:]
 			continue
 		}
-		if cap(args) < 1+n {
-			args = make([]any, 1+n)
-		} else {
-			args = args[:1+n]
-		}
-		args[0] = entityID
+		nv := h.prepNV(1 + n)
+		nv[0].Value = eidVal
 		for i := range n {
-			args[1+i] = rem[i]
+			nv[1+i].Value = rem[i]
 		}
-		execArgs := args
-		if t.rec != nil {
-			execArgs = append([]any(nil), args...)
-		}
-		if _, err := t.execID(sid, execArgs...); err != nil {
+		if _, err := t.execPrepared(h, sid, 1+n); err != nil {
 			return 0, err
 		}
 		rem = rem[n:]
@@ -136,38 +145,57 @@ type EntityActivity struct {
 
 // Activity returns when each entity was last used.
 func (t *Tx) Activity() ([]EntityActivity, error) {
-	rows, err := t.queryID(stmtSelectActivity)
+	h, err := t.ensureConn()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []EntityActivity
-	for rows.Next() {
-		var a EntityActivity
-		if err := rows.Scan(&a.ID, &a.AccessedAt); err != nil {
-			return nil, err
+	err = h.queryRaw(stmtSelectActivity, 0, func(rows driver.Rows) error {
+		vals := h.prepScanVals(2)
+		defer h.clearScanVals(2)
+		for {
+			if err := rows.Next(vals); err == io.EOF {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			out = append(out, EntityActivity{
+				ID:         asInt64(vals[0]),
+				AccessedAt: asInt64(vals[1]),
+			})
 		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	})
+	return out, err
 }
 
 // AccessedAt returns when an entity was last used.
 func (t *Tx) AccessedAt(entityID int64) (int64, error) {
-	row, err := t.queryRowID(stmtSelectAccessedAt, entityID)
+	h, err := t.ensureConn()
 	if err != nil {
 		return 0, err
 	}
-	var at int64
-	err = row.Scan(&at)
-	if errors.Is(err, sql.ErrNoRows) {
+	nv := h.prepNV(1)
+	nv[0].Value = entityID
+	found, err := h.queryOneRow(stmtSelectAccessedAt, 1, 1)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
 		return 0, fmt.Errorf("%w: %d", ErrEntityGone, entityID)
 	}
-	return at, err
+	at := asInt64(h.scanVals[0])
+	h.clearScanVals(1)
+	return at, nil
 }
 
 // TouchAll records activity on every entity.
 func (t *Tx) TouchAll(at int64) error {
-	_, err := t.execID(stmtTouchAll, at)
+	h, err := t.ensureConn()
+	if err != nil {
+		return err
+	}
+	nv := h.prepNV(1)
+	nv[0].Value = at
+	_, err = t.execPrepared(h, stmtTouchAll, 1)
 	return err
 }

@@ -10,6 +10,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -283,10 +284,10 @@ func openWriteDB(path string) (*sql.DB, error) {
 		"busy_timeout(10000)",
 		"foreign_keys(ON)",
 		"temp_store(MEMORY)",
-		"cache_size(-65536)",
-		"mmap_size(268435456)",
-		"wal_autocheckpoint(4000)",
-		"journal_size_limit(67108864)",
+		"cache_size(-262144)",
+		"mmap_size(536870912)",
+		"wal_autocheckpoint(8000)",
+		"journal_size_limit(134217728)",
 	} {
 		q.Add("_pragma", p)
 	}
@@ -301,7 +302,7 @@ func openReadDB(path string, conns int) (*sql.DB, error) {
 		"busy_timeout(10000)",
 		"temp_store(MEMORY)",
 		"cache_size(-16384)",
-		"mmap_size(268435456)",
+		"mmap_size(536870912)",
 	} {
 		q.Add("_pragma", p)
 	}
@@ -371,7 +372,7 @@ func (s *Store) Close() error {
 }
 
 // maxGroup is the most writes committed together.
-const maxGroup = 64
+const maxGroup = 32
 
 type soloKey struct{}
 
@@ -517,13 +518,19 @@ func (s *Store) commitSolo(ctx context.Context, fn func(*Tx) error) error {
 		}
 	}
 
+	if s.cache.dirty.Load() != 0 {
+		if err := s.cache.reloadDirtyLocked(s.wconn, dirtyAll); err != nil {
+			return fmt.Errorf("store: reloading cache: %w", err)
+		}
+	}
+
 	telOn := telemetry.Enabled()
 	var stats commitStats
 	if telOn {
 		stats = startSoloCommit(ctx)
 	}
 
-	if _, err := s.wconn.execID(stmtBeginImmediate); err != nil {
+	if err := s.wconn.execNoArgs(stmtBeginImmediate); err != nil {
 		err = fmt.Errorf("store: begin: %w", err)
 		if telOn {
 			stats.finishSolo(err)
@@ -552,7 +559,7 @@ func (s *Store) commitSolo(ctx context.Context, fn func(*Tx) error) error {
 	t.after = nil
 	t.rec = nil
 	if err != nil {
-		s.wconn.execID(stmtRollback)
+		_ = s.wconn.execNoArgs(stmtRollback)
 		if telOn {
 			stats.finishSolo(err)
 		}
@@ -562,7 +569,7 @@ func (s *Store) commitSolo(ctx context.Context, fn func(*Tx) error) error {
 	// Flush coalesced sequence allocations before committing.
 	seqStmts, err := s.soloDelta.flushSeqs(s.wconn, repl != nil)
 	if err != nil {
-		s.wconn.execID(stmtRollback)
+		_ = s.wconn.execNoArgs(stmtRollback)
 		if telOn {
 			stats.finishSolo(err)
 		}
@@ -576,8 +583,8 @@ func (s *Store) commitSolo(ctx context.Context, fn func(*Tx) error) error {
 	if telOn {
 		commitStart = time.Now()
 	}
-	if _, err := s.wconn.execID(stmtCommit); err != nil {
-		s.wconn.execID(stmtRollback)
+	if err := s.wconn.execNoArgs(stmtCommit); err != nil {
+		_ = s.wconn.execNoArgs(stmtRollback)
 		err = fmt.Errorf("store: commit: %w", err)
 		if telOn {
 			stats.commit = time.Since(commitStart)
@@ -603,12 +610,6 @@ func (s *Store) commitSolo(ctx context.Context, fn func(*Tx) error) error {
 }
 
 func (s *Store) commitGroup(group []*writeReq) {
-	s.repMu.Lock()
-	defer s.repMu.Unlock()
-	s.hookMu.RLock()
-	gate, repl := s.gate, s.repl
-	s.hookMu.RUnlock()
-
 	if cap(s.resultsBuf) < len(group) {
 		s.resultsBuf = make([]error, len(group))
 	} else {
@@ -616,6 +617,20 @@ func (s *Store) commitGroup(group []*writeReq) {
 		clear(s.resultsBuf)
 	}
 	results := s.resultsBuf
+	// Deliver results AFTER releasing repMu so woken waiters do not bounce on repMu.
+	defer func() {
+		for i, req := range group {
+			req.done <- results[i]
+		}
+		clear(group)
+	}()
+
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+	s.hookMu.RLock()
+	gate, repl := s.gate, s.repl
+	s.hookMu.RUnlock()
+
 	s.liveBuf = s.liveBuf[:0]
 	for i, req := range group {
 		switch {
@@ -632,14 +647,18 @@ func (s *Store) commitGroup(group []*writeReq) {
 		}
 	}
 	live := s.liveBuf
-	defer func() {
-		for i, req := range group {
-			req.done <- results[i]
-		}
-		clear(group)
-	}()
 	if len(live) == 0 {
 		return
+	}
+
+	if s.cache.dirty.Load() != 0 {
+		if err := s.cache.reloadDirtyLocked(s.wconn, dirtyAll); err != nil {
+			rerr := fmt.Errorf("store: reloading cache: %w", err)
+			for _, i := range live {
+				results[i] = rerr
+			}
+			return
+		}
 	}
 
 	telOn := telemetry.Enabled()
@@ -649,7 +668,7 @@ func (s *Store) commitGroup(group []*writeReq) {
 		defer func() { stats.finish(results, live) }()
 	}
 
-	if _, err := s.wconn.execID(stmtBeginImmediate); err != nil {
+	if err := s.wconn.execNoArgs(stmtBeginImmediate); err != nil {
 		for _, i := range live {
 			results[i] = fmt.Errorf("store: begin: %w", err)
 		}
@@ -663,19 +682,14 @@ func (s *Store) commitGroup(group []*writeReq) {
 	useSavepoint := len(live) > 1
 	totalStmts := 0
 
-	for _, i := range live {
-		s.txDeltaBuf.reset()
+	if !useSavepoint {
+		// Single live write in group: run directly into groupDelta without
+		// savepoints or txDeltaBuf merge overhead.
+		i := live[0]
 		t := &s.groupTx
-		*t = Tx{s: s, h: s.wconn, inTx: true, delta: &s.txDeltaBuf, group: &s.groupDelta}
-		var stmts []Stmt
+		*t = Tx{s: s, h: s.wconn, inTx: true, delta: &s.groupDelta}
 		if repl != nil {
-			t.rec = &stmts
-		}
-		if useSavepoint {
-			if _, err := s.wconn.execID(stmtSavepoint); err != nil {
-				results[i] = fmt.Errorf("store: savepoint: %w", err)
-				continue
-			}
+			t.rec = &all
 		}
 		var fnStart time.Time
 		if telOn {
@@ -683,42 +697,72 @@ func (s *Store) commitGroup(group []*writeReq) {
 		}
 		err := s.callWrite(group[i].fn, t)
 		if telOn {
-			stats.fn += time.Since(fnStart)
+			stats.fn = time.Since(fnStart)
 		}
-		totalStmts += t.stmtCount
-		if useSavepoint {
+		totalStmts = t.stmtCount
+		afters = t.after
+		t.after = nil
+		t.rec = nil
+		if err != nil {
+			results[i] = err
+			_ = s.wconn.execNoArgs(stmtRollback)
+			return
+		}
+		s.okIdxBuf = append(s.okIdxBuf, i)
+	} else {
+		for _, i := range live {
+			s.txDeltaBuf.reset()
+			t := &s.groupTx
+			*t = Tx{s: s, h: s.wconn, inTx: true, delta: &s.txDeltaBuf, group: &s.groupDelta}
+			var stmts []Stmt
+			if repl != nil {
+				t.rec = &stmts
+			}
+			if err := s.wconn.execNoArgs(stmtSavepoint); err != nil {
+				results[i] = fmt.Errorf("store: savepoint: %w", err)
+				continue
+			}
+			var fnStart time.Time
+			if telOn {
+				fnStart = time.Now()
+			}
+			err := s.callWrite(group[i].fn, t)
+			if telOn {
+				stats.fn += time.Since(fnStart)
+			}
+			totalStmts += t.stmtCount
 			if err != nil {
-				if _, rerr := s.wconn.execID(stmtRollbackTo); rerr != nil {
+				if rerr := s.wconn.execNoArgs(stmtRollbackTo); rerr != nil {
 					err = errors.Join(err, rerr)
 				}
 			}
-			if _, rerr := s.wconn.execID(stmtRelease); rerr != nil && err == nil {
+			if rerr := s.wconn.execNoArgs(stmtRelease); rerr != nil && err == nil {
 				err = rerr
 			}
-		}
-		if err != nil {
-			results[i] = err
-			continue
-		}
-		s.txDeltaBuf.mergeInto(&s.groupDelta)
-		s.okIdxBuf = append(s.okIdxBuf, i)
-		if len(t.after) > 0 {
-			afters = append(afters, t.after...)
-		}
-		if repl != nil && len(stmts) > 0 {
-			all = append(all, stmts...)
+			if err != nil {
+				results[i] = err
+				continue
+			}
+			s.txDeltaBuf.mergeInto(&s.groupDelta)
+			s.okIdxBuf = append(s.okIdxBuf, i)
+			if len(t.after) > 0 {
+				afters = append(afters, t.after...)
+			}
+			if repl != nil && len(stmts) > 0 {
+				all = append(all, stmts...)
+			}
 		}
 	}
 
 	okIdx := s.okIdxBuf
 	if len(okIdx) == 0 {
-		s.wconn.execID(stmtRollback)
+		_ = s.wconn.execNoArgs(stmtRollback)
 		return
 	}
 
 	seqStmts, err := s.groupDelta.flushSeqs(s.wconn, repl != nil)
 	if err != nil {
-		s.wconn.execID(stmtRollback)
+		_ = s.wconn.execNoArgs(stmtRollback)
 		for _, i := range okIdx {
 			results[i] = fmt.Errorf("store: flush sequences: %w", err)
 		}
@@ -735,8 +779,8 @@ func (s *Store) commitGroup(group []*writeReq) {
 	if telOn {
 		commitStart = time.Now()
 	}
-	if _, err := s.wconn.execID(stmtCommit); err != nil {
-		s.wconn.execID(stmtRollback)
+	if err := s.wconn.execNoArgs(stmtCommit); err != nil {
+		_ = s.wconn.execNoArgs(stmtRollback)
 		if telOn {
 			stats.commit = time.Since(commitStart)
 		}
@@ -816,22 +860,31 @@ func (s *Store) releaseRead(h *connHandle) {
 	s.readers.Done()
 }
 
-// readOne runs fn on a pooled read connection WITHOUT opening a SQLite
-// transaction (single-statement snapshot isolation, zero BEGIN/COMMIT overhead).
-func (s *Store) readOne(ctx context.Context, fn func(*connHandle) error) error {
-	h, err := s.acquireRead(ctx)
-	if err != nil {
-		return err
+// ensureCacheClean reloads any dirty cache subsets in mask exclusively from
+// s.wconn under s.repMu, protected against concurrent Store.Close.
+func (s *Store) ensureCacheClean(mask uint32) error {
+	if s.cache.dirty.Load()&mask == 0 {
+		return nil
 	}
-	defer s.releaseRead(h)
-	return fn(h)
+	s.readersMu.RLock()
+	if s.readClosed {
+		s.readersMu.RUnlock()
+		return ErrClosed
+	}
+	s.readers.Add(1)
+	s.readersMu.RUnlock()
+	defer s.readers.Done()
+
+	s.repMu.Lock()
+	defer s.repMu.Unlock()
+	return s.cache.reloadDirtyLocked(s.wconn, mask)
 }
 
 // Read runs fn in a read-only transaction. The SQLite connection and DEFERRED
 // read transaction are acquired lazily on the first SQL statement, so pure
 // in-memory reads (CountMessages, EntitySize, cached MessageHeaderByLock) pay
 // zero connection or transaction overhead.
-func (s *Store) Read(ctx context.Context, fn func(*Tx) error) error {
+func (s *Store) Read(ctx context.Context, fn func(*Tx) error) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -847,48 +900,57 @@ func (s *Store) Read(ctx context.Context, fn func(*Tx) error) error {
 	t := readTxPool.Get().(*Tx)
 	t.s = s
 	t.readCtx = ctx
-	err := fn(t)
-	h := t.h
-	inTx := t.inTx
-	after := t.after
-	t.s = nil
-	t.h = nil
-	t.readCtx = nil
-	t.inTx = false
-	t.after = nil
-	readTxPool.Put(t)
+	panicked := true
+	defer func() {
+		h := t.h
+		inTx := t.inTx
+		var after []func()
+		if !panicked {
+			after = t.after
+		}
+		t.s = nil
+		t.h = nil
+		t.readCtx = nil
+		t.readEpoch = 0
+		t.inTx = false
+		t.after = nil
+		readTxPool.Put(t)
 
-	if h != nil {
-		if inTx {
-			if err != nil {
-				h.execID(stmtRollback)
-			} else if _, cerr := h.execID(stmtCommit); cerr != nil {
-				h.execID(stmtRollback)
-				err = fmt.Errorf("store: commit: %w", cerr)
+		if h != nil {
+			if inTx {
+				if panicked || retErr != nil {
+					_ = h.execNoArgs(stmtRollback)
+				} else if cerr := h.execNoArgs(stmtCommit); cerr != nil {
+					_ = h.execNoArgs(stmtRollback)
+					retErr = fmt.Errorf("store: commit: %w", cerr)
+				}
+			}
+			if s.inMemory {
+				s.repMu.Unlock()
+			} else {
+				s.rpool <- h
 			}
 		}
-		if s.inMemory {
-			s.repMu.Unlock()
-		} else {
-			s.rpool <- h
+		if !panicked && retErr == nil {
+			for _, afterFn := range after {
+				afterFn()
+			}
 		}
-	}
-	if err != nil {
-		return err
-	}
-	for _, afterFn := range after {
-		afterFn()
-	}
-	return nil
+	}()
+
+	retErr = fn(t)
+	panicked = false
+	return retErr
 }
 
 // Tx is a database transaction.
 type Tx struct {
-	s        *Store
-	h        *connHandle
-	readOnly bool
-	readCtx  context.Context
-	inTx     bool
+	s         *Store
+	h         *connHandle
+	readOnly  bool
+	readCtx   context.Context
+	readEpoch uint64 // storeCache.lockEpoch captured before BEGIN DEFERRED
+	inTx      bool
 
 	// rec, when not nil, collects the statements that change the database,
 	// for replication.
@@ -903,6 +965,32 @@ type Tx struct {
 	// the same SQLite tx.
 	delta *txDelta
 	group *txDelta
+}
+
+func (t *Tx) writeDelta() *txDelta {
+	if t.readOnly {
+		return nil
+	}
+	return t.delta
+}
+
+// ensureCacheClean reloads any dirty cache subsets in mask exclusively from
+// s.wconn under s.repMu. Write Txs always reload dirtyAll before BEGIN IMMEDIATE.
+func (t *Tx) ensureCacheClean(mask uint32) error {
+	if t.s.cache.dirty.Load()&mask == 0 {
+		return nil
+	}
+	if !t.readOnly {
+		return nil
+	}
+	if t.s.inMemory && t.h != nil {
+		// On :memory: with t.h != nil, Store.Read already holds repMu and t.h == wconn
+		// with no uncommitted writes.
+		return t.s.cache.reloadDirtyLocked(t.s.wconn, mask)
+	}
+	t.s.repMu.Lock()
+	defer t.s.repMu.Unlock()
+	return t.s.cache.reloadDirtyLocked(t.s.wconn, mask)
 }
 
 // ensureConn lazily acquires a read connection and starts a DEFERRED read
@@ -936,7 +1024,10 @@ func (t *Tx) ensureConn() (*connHandle, error) {
 			}
 		}
 	}
-	if _, err := t.h.execID(stmtBeginDeferred); err != nil {
+	// Capture lockEpoch BEFORE starting the DEFERRED transaction so no
+	// WAL snapshot acquired inside this Tx can outdate our epoch check.
+	t.readEpoch = t.s.cache.lockEpoch.Load()
+	if err := t.h.execNoArgs(stmtBeginDeferred); err != nil {
 		if t.s.inMemory {
 			t.s.repMu.Unlock()
 		} else {
@@ -958,82 +1049,25 @@ func (t *Tx) AfterCommit(fn func()) { t.after = append(t.after, fn) }
 // ones already scheduled.
 func (t *Tx) AfterCommitFirst(fn func()) { t.after = append([]func(){fn}, t.after...) }
 
-func (t *Tx) execID(id stmtID, args ...any) (sql.Result, error) {
-	h, err := t.ensureConn()
-	if err != nil {
-		return nil, err
+// execPrepared executes fixed statement id using the first n entries already
+// populated in h.nv (where h came from t.ensureConn). When replication is
+// active, it snapshots those arguments before h.nv is cleared.
+func (t *Tx) execPrepared(h *connHandle, id stmtID, n int) (driver.Result, error) {
+	var recArgs []any
+	if t.rec != nil {
+		recArgs = make([]any, n)
+		for i := range n {
+			recArgs[i] = h.nv[i].Value
+		}
 	}
-	res, err := h.execID(id, args...)
+	res, err := h.execPreparedNV(id, n)
 	if err == nil {
 		t.stmtCount++
 		if t.rec != nil {
-			*t.rec = append(*t.rec, Stmt{Query: stmtSQL[id], Args: args})
+			*t.rec = append(*t.rec, Stmt{Query: stmtSQL[id], Args: recArgs})
 		}
 	}
 	return res, err
-}
-
-func (t *Tx) queryID(id stmtID, args ...any) (*sql.Rows, error) {
-	h, err := t.ensureConn()
-	if err != nil {
-		return nil, err
-	}
-	return h.queryID(id, args...)
-}
-
-func (t *Tx) queryRowID(id stmtID, args ...any) (*sql.Row, error) {
-	h, err := t.ensureConn()
-	if err != nil {
-		return nil, err
-	}
-	return h.queryRowID(id, args...)
-}
-
-// execDyn executes a dynamic SQL write statement (optionally cached in h.dyn).
-func (t *Tx) execDyn(cacheable bool, query string, args ...any) (sql.Result, error) {
-	h, err := t.ensureConn()
-	if err != nil {
-		return nil, err
-	}
-	var res sql.Result
-	if cacheable {
-		st, serr := h.dynStmt(query)
-		if serr != nil {
-			return nil, serr
-		}
-		res, err = st.Exec(args...)
-	} else {
-		if err := h.ensureOpen(); err != nil {
-			return nil, err
-		}
-		res, err = h.conn.ExecContext(bgCtx, query, args...)
-	}
-	if err == nil {
-		t.stmtCount++
-		if t.rec != nil {
-			*t.rec = append(*t.rec, Stmt{Query: query, Args: args})
-		}
-	}
-	return res, err
-}
-
-// queryDyn executes a dynamic SQL query (optionally cached in h.dyn).
-func (t *Tx) queryDyn(cacheable bool, query string, args ...any) (*sql.Rows, error) {
-	h, err := t.ensureConn()
-	if err != nil {
-		return nil, err
-	}
-	if cacheable {
-		st, err := h.dynStmt(query)
-		if err != nil {
-			return nil, err
-		}
-		return st.Query(args...)
-	}
-	if err := h.ensureOpen(); err != nil {
-		return nil, err
-	}
-	return h.conn.QueryContext(bgCtx, query, args...)
 }
 
 func placeholders(n int) string {
