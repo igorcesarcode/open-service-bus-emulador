@@ -8,6 +8,6 @@
   },
   "dependencies": {
     "@azure/service-bus": "7.10.0",
-    "@modelcontextprotocol/sdk": "1.17.5"
+    "@modelcontextprotocol/sdk": "1.32.3"
   }
 }
