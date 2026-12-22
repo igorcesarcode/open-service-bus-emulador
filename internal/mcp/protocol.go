@@ -8,6 +8,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,9 @@ var supportedVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
 
 // maxRequestBody bounds a request; a message body to send travels inside it.
 const maxRequestBody = 16 << 20
+
+// maxBatchSize bounds the number of JSON-RPC requests in one batch.
+const maxBatchSize = 100
 
 // callTimeout bounds one tool call.
 const callTimeout = 2 * time.Minute
@@ -145,7 +149,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request too large or unreadable", http.StatusRequestEntityTooLarge)
 		return
 	}
-	body = trimSpace(body)
+	body = bytes.TrimSpace(body)
 	var replies []json.RawMessage
 	if len(body) > 0 && body[0] == '[' {
 		var batch []json.RawMessage
@@ -153,7 +157,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, errorResponse(nil, codeInvalidRequest, "invalid batch"))
 			return
 		}
+		if len(batch) > maxBatchSize {
+			writeJSON(w, http.StatusOK, errorResponse(nil, codeInvalidRequest, fmt.Sprintf("batch exceeds maximum of %d requests", maxBatchSize)))
+			return
+		}
 		for _, m := range batch {
+			if r.Context().Err() != nil {
+				return
+			}
 			if rep := s.handleMessage(r.Context(), m); rep != nil {
 				replies = append(replies, rep)
 			}
@@ -186,8 +197,6 @@ func loopbackOrigin(origin string) bool {
 	ip := net.ParseIP(oh)
 	return ip != nil && ip.IsLoopback()
 }
-
-func trimSpace(b []byte) []byte { return []byte(strings.TrimSpace(string(b))) }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

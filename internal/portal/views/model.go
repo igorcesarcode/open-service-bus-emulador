@@ -13,9 +13,8 @@ type Info struct {
 	ConnectionStr   string // shared port
 	AMQPConnection  string
 	HTTPConnection  string
-	HasCertificate  bool
-	Queues, Topics  int
-	ActivityEnabled bool
+	HasCertificate bool
+	Queues, Topics int
 }
 
 // Nav identifies the page highlighted in the side menu.
@@ -142,7 +141,6 @@ type Check struct {
 // Tile is a headline number of an entity page.
 type Tile struct {
 	Label, Value, Unit string
-	Link               string
 }
 
 // KV is a labelled value.
@@ -186,11 +184,11 @@ type RuleRow struct {
 
 // RulesPage is the rules page of a subscription.
 type RulesPage struct {
-	Path, Name, TopicName string
-	Rules                 []RuleRow
-	Sample                string
-	Results               []RuleResultView
-	Tested                bool
+	Path, Name string
+	Rules      []RuleRow
+	Sample     string
+	Results    []RuleResultView
+	Tested     bool
 }
 
 // RuleResultView is the outcome of one rule on the sample message.
@@ -209,11 +207,12 @@ type RuleForm struct {
 	Name          string
 	Kind          string
 	Kinds         []string
-	SQL           string
-	Action        string
-	Parameters    string
-	Correlation   []Field
-	CorrProps     string
+	SQL              string
+	Action           string
+	ActionParameters string
+	Parameters       string
+	Correlation      []Field
+	CorrProps        string
 }
 
 // ActivityRow is a row of the activity log.
@@ -253,6 +252,8 @@ type MessageRow struct {
 	// Held is the opaque value that carries a received message between
 	// requests: sequence number, lock token and lock expiry.
 	Held string
+	// Deleted is true for messages already removed by Receive and delete.
+	Deleted bool
 }
 
 // MessageDetail is the detail panel of a message.
@@ -296,12 +297,15 @@ type Explorer struct {
 	Selected int64
 	// CanDeadLetter is false in a dead-letter queue.
 	CanDeadLetter bool
+	// RequiresSession is true when the entity requires message sessions.
+	RequiresSession bool
+	// SessionID is the session targeted in Receive Mode on session entities.
+	SessionID string
 }
 
 // SendPanel is the Send messages side panel.
 type SendPanel struct {
 	Path, Name   string
-	Queue        string
 	ContentTypes []string
 	ContentType  string
 	Body         string

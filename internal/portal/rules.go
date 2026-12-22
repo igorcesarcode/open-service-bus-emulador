@@ -94,22 +94,27 @@ func (h *Handler) rulesPage(w http.ResponseWriter, r *http.Request) {
 	if e == nil {
 		return
 	}
-	h.renderRules(w, r, e, defaultSample, nil)
+	h.renderRules(w, r, e, defaultSample, nil, nil)
 }
 
-func (h *Handler) renderRules(w http.ResponseWriter, r *http.Request, e *broker.Entity, sample string, results []broker.RuleResult) {
+func (h *Handler) renderRules(w http.ResponseWriter, r *http.Request, e *broker.Entity, sample string, sampleMsg *broker.SampleMessage, results []broker.RuleResult) {
 	rules, err := h.opts.Broker.Rules(e.Path)
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	p := views.RulesPage{Path: e.Path, Name: e.DisplayPath(), TopicName: e.Topic.Name, Sample: sample}
+	p := views.RulesPage{Path: e.Path, Name: e.DisplayPath(), Sample: sample}
 	for _, ru := range rules {
 		p.Rules = append(p.Rules, views.RuleRow{Name: ru.Name, Type: ruleType(ru), Filter: ruleFilterText(ru), Action: ru.Action})
 	}
 	if results != nil {
 		p.Tested = true
-		in, _ := parseSample(sample)
+		var in broker.SampleMessage
+		if sampleMsg != nil {
+			in = *sampleMsg
+		} else {
+			in, _ = parseSample(sample)
+		}
 		for _, res := range results {
 			p.Results = append(p.Results, views.RuleResultView{
 				Name: res.Name, Matched: res.Matched, Error: res.Error, Changes: sampleDiff(in, res.After),
@@ -234,7 +239,7 @@ func (h *Handler) testRules(w http.ResponseWriter, r *http.Request) {
 	sample := r.PostFormValue("sample")
 	msg, err := parseSample(sample)
 	if err != nil {
-		http.Error(w, "Message: "+err.Error(), http.StatusUnprocessableEntity)
+		h.render(w, r, http.StatusUnprocessableEntity, views.RuleTestError("Message: "+err.Error()))
 		return
 	}
 	rules, err := h.opts.Broker.Rules(e.Path)
@@ -242,7 +247,7 @@ func (h *Handler) testRules(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
-	h.renderRules(w, r, e, sample, append([]broker.RuleResult{}, broker.TestRules(rules, msg)...))
+	h.renderRules(w, r, e, sample, &msg, append([]broker.RuleResult{}, broker.TestRules(rules, msg)...))
 }
 
 var filterKinds = []string{string(broker.FilterSQL), string(broker.FilterCorrelation), string(broker.FilterTrue), string(broker.FilterFalse)}
@@ -252,7 +257,7 @@ func ruleFormFor(e *broker.Entity, rule broker.Rule, edit bool, formErr string) 
 	f := views.RuleForm{
 		Path: e.Path, SubName: e.DisplayPath(), Edit: edit, Error: formErr, Name: rule.Name,
 		Kind: string(rule.Filter.Kind), Kinds: filterKinds, SQL: rule.Filter.SQL, Action: rule.Action,
-		Parameters: typedLines(rule.Filter.Parameters),
+		ActionParameters: typedLines(rule.ActionParameters), Parameters: typedLines(rule.Filter.Parameters),
 	}
 	if f.Kind == "" {
 		f.Kind = string(broker.FilterSQL)
@@ -342,6 +347,11 @@ func ruleFromForm(r *http.Request) (broker.Rule, error) {
 		}
 		rule.Filter.Correlation = c
 	}
+	if ap, err := parseTyped(r.PostFormValue("actionParameters")); err != nil {
+		errs = append(errs, fmt.Errorf("SQL action parameters: %w", err))
+	} else if len(ap) > 0 {
+		rule.ActionParameters = ap
+	}
 	return rule, errors.Join(errs...)
 }
 
@@ -352,6 +362,19 @@ func (h *Handler) saveRule(w http.ResponseWriter, r *http.Request) {
 	}
 	edit := r.PostFormValue("edit") != ""
 	rule, err := ruleFromForm(r)
+	if err == nil && edit {
+		// Preserve existing ActionParameters when a caller omits the field.
+		if _, posted := r.PostForm["actionParameters"]; !posted {
+			if existing, rerr := h.opts.Broker.Rules(e.Path); rerr == nil {
+				for _, ru := range existing {
+					if strings.EqualFold(ru.Name, rule.Name) {
+						rule.ActionParameters = ru.ActionParameters
+						break
+					}
+				}
+			}
+		}
+	}
 	if err == nil {
 		ctx := broker.WithActor(r.Context(), Actor)
 		if edit {

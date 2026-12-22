@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	sessionCookie = "osb_portal"
-	sessionTTL    = 8 * time.Hour
+	sessionCookie     = "osb_portal"
+	sessionTTL        = 8 * time.Hour
+	maxPortalSessions = 1024
 )
 
 // public reports whether a request needs no login: the login page and the
@@ -48,6 +49,10 @@ func (h *Handler) loginPage(w http.ResponseWriter, r *http.Request) {
 // login accepts the name and key of a namespace policy with Manage, given
 // separately or as a connection string.
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
+	if h.opts.Auth == nil || !h.opts.Auth.Enabled() {
+		http.Redirect(w, r, Prefix, http.StatusSeeOther)
+		return
+	}
 	name, key := strings.TrimSpace(r.PostFormValue("name")), strings.TrimSpace(r.PostFormValue("key"))
 	if cs := strings.TrimSpace(r.PostFormValue("connection")); cs != "" {
 		for _, part := range strings.Split(cs, ";") {
@@ -68,8 +73,24 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	var b [24]byte
 	rand.Read(b[:])
 	id := hex.EncodeToString(b[:])
+	now := h.opts.Now()
 	h.sessionMu.Lock()
-	h.sessions[id] = h.opts.Now().Add(sessionTTL)
+	for k, exp := range h.sessions {
+		if now.After(exp) {
+			delete(h.sessions, k)
+		}
+	}
+	if len(h.sessions) >= maxPortalSessions {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range h.sessions {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey, oldestExp = k, exp
+			}
+		}
+		delete(h.sessions, oldestKey)
+	}
+	h.sessions[id] = now.Add(sessionTTL)
 	h.sessionMu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: id, Path: Prefix, HttpOnly: true, SameSite: http.SameSiteStrictMode,

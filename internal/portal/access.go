@@ -54,6 +54,9 @@ func (h *Handler) policiesData(a *auth.Authority, errMsg string) views.PoliciesP
 	for _, pol := range a.Policies("", true) {
 		cs := strings.Replace(conn, "SharedAccessKeyName=RootManageSharedAccessKey", "SharedAccessKeyName="+pol.Name, 1)
 		cs = strings.Replace(cs, "SharedAccessKey=SAS_KEY_VALUE", "SharedAccessKey="+pol.PrimaryKey, 1)
+		if pol.Scope != "" {
+			cs += ";EntityPath=" + pol.Scope
+		}
 		p.Rows = append(p.Rows, views.PolicyRow{
 			Scope: pol.Scope, ScopeLabel: scopeLabel(pol.Scope), Name: pol.Name, Rights: strings.Join(pol.Rights.Normalize().Names(), ", "),
 			PrimaryKey: pol.PrimaryKey, SecondaryKey: pol.SecondaryKey, Connection: cs,

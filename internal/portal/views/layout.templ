@@ -9,6 +9,7 @@ templ Page(l Layout) {
 			<meta charset="utf-8"/>
 			<meta name="viewport" content="width=device-width, initial-scale=1"/>
 			<title>{ l.Title } - open-service-bus</title>
+			<meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":false}]}'/>
 			<link rel="stylesheet" href="/$portal/assets/portal.css"/>
 			<script src="/$portal/assets/htmx.min.js"></script>
 			<script src="/$portal/assets/portal.js" defer></script>

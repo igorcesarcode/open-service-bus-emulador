@@ -21,8 +21,8 @@ templ EntityPageView(l Layout, e EntityPage) {
 			}
 			<a class="cmd" href={ templ.SafeURL("/$portal/explorer?path=" + queryEscape(e.Path)) }>Service Bus Explorer</a>
 			<a class="cmd" href={ templ.SafeURL("/$portal/entity/edit?path=" + queryEscape(e.Path)) }>Properties</a>
-			<button class="cmd" type="button" hx-post="/$portal/entities/delete" hx-vals={ fmt.Sprintf(`{"path": %q, "redirect": "1"}`, e.Path) } hx-confirm={ "Delete " + e.Kind + " " + e.Name + " and its messages?" }>Delete</button>
-			<button class="cmd" type="button" hx-get="/$portal/entity/live" hx-vals={ fmt.Sprintf(`{"path": %q}`, e.Path) } hx-target="#live" hx-include="#range">&#8635; Refresh</button>
+			<button class="cmd" type="button" hx-post="/$portal/entities/delete" hx-vals={ hxVals("path", e.Path, "redirect", "1") } hx-confirm={ "Delete " + e.Kind + " " + e.Name + " and its messages?" }>Delete</button>
+			<button class="cmd" type="button" hx-get="/$portal/entity/live" hx-vals={ hxVals("path", e.Path) } hx-target="#live" hx-include="#range">&#8635; Refresh</button>
 		</div>
 		<details open class="essentials">
 			<summary>Essentials</summary>
@@ -33,12 +33,12 @@ templ EntityPageView(l Layout, e EntityPage) {
 				}
 			</dl>
 		</details>
-		<div id="live" hx-get="/$portal/entity/live" hx-vals={ fmt.Sprintf(`{"path": %q}`, e.Path) } hx-trigger="every 5s" hx-include="#range" hx-swap="innerHTML">
+		<div id="live" hx-get="/$portal/entity/live" hx-vals={ hxVals("path", e.Path) } hx-trigger="every 5s" hx-include="#range" hx-swap="innerHTML">
 			@EntityLiveView(e.Live)
 		</div>
 		if e.Kind == "topic" {
 			<h3 class="section">Subscriptions</h3>
-			<input class="search" type="search" name="q" value={ e.Query } placeholder="Search to filter items..." hx-get="/$portal/entity/subscriptions" hx-vals={ fmt.Sprintf(`{"path": %q}`, e.Path) } hx-trigger="input changed delay:250ms, search" hx-target="#subs"/>
+			<input class="search" type="search" name="q" value={ e.Query } placeholder="Search to filter items..." hx-get="/$portal/entity/subscriptions" hx-vals={ hxVals("path", e.Path) } hx-trigger="input changed delay:250ms, search" hx-target="#subs"/>
 			<table class="list">
 				<thead><tr><th>Name</th><th>Status</th><th>Message count</th><th>Max delivery count</th><th>Client Scoped</th><th>Shared</th></tr></thead>
 				<tbody id="subs">
@@ -91,7 +91,7 @@ templ EntityLiveView(l EntityLive) {
 		<div id="range" class="pills" role="radiogroup">
 			for _, r := range l.Ranges {
 				<label class={ "pill", templ.KV("on", r.Active) }>
-					<input type="radio" name="range" value={ r.Key } checked?={ r.Active } hx-get="/$portal/entity/live" hx-vals={ fmt.Sprintf(`{"path": %q}`, l.Path) } hx-target="#live" hx-include="#range"/>
+					<input type="radio" name="range" value={ r.Key } checked?={ r.Active } hx-get="/$portal/entity/live" hx-vals={ hxVals("path", l.Path) } hx-target="#live" hx-include="#range"/>
 					{ r.Label }
 				</label>
 			}

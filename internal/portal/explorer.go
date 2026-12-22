@@ -147,6 +147,7 @@ func (h *Handler) explorerData(r *http.Request, st *explorerState, op string, ex
 	ex := views.Explorer{
 		Path: e.Path, Name: e.DisplayPath(), Kind: string(e.Kind), Mode: st.mode, Queue: st.queue,
 		Count: st.count, UTC: st.utc, CanDeadLetter: st.queue == "active", Selected: formInt(r, "selected", 0),
+		RequiresSession: e.Properties.RequiresSession, SessionID: strings.TrimSpace(r.FormValue("sessionId")),
 	}
 	if e.Topic != nil {
 		ex.TopicPath, ex.TopicName = e.Topic.Path, e.Topic.Name
@@ -154,23 +155,29 @@ func (h *Handler) explorerData(r *http.Request, st *explorerState, op string, ex
 	if extra != nil {
 		ex.Message, ex.Error = extra.message, extra.err
 	}
-	var err error
-	if ex.Tabs, ex.Total, err = h.tabs(ctx, e, st.queue); err != nil {
-		ex.Error = err.Error()
-		return ex
-	}
 	addr, err := h.address(e.Path, st.queue)
 	if err != nil {
 		ex.Error = err.Error()
 		return ex
 	}
-	add := func(d *broker.Delivery) {
+	loadTabs := func() {
+		tabs, total, terr := h.tabs(ctx, e, st.queue)
+		if terr != nil {
+			if ex.Error == "" {
+				ex.Error = terr.Error()
+			}
+			return
+		}
+		ex.Tabs, ex.Total = tabs, total
+	}
+	add := func(d *broker.Delivery, deleted bool) {
 		x, err := decode(d)
 		if err != nil {
-			ex.Rows = append(ex.Rows, views.MessageRow{Seq: d.SequenceNumber, Text: "cannot decode: " + err.Error()})
+			ex.Rows = append(ex.Rows, views.MessageRow{Seq: d.SequenceNumber, Text: "cannot decode: " + err.Error(), Deleted: deleted})
 			return
 		}
 		row := x.row(h.opts.Location, st.utc)
+		row.Deleted = deleted
 		if d.LockToken != (broker.LockToken{}) {
 			row.Held = held{d.SequenceNumber, d.LockToken, d.LockedUntil}.String()
 		}
@@ -178,31 +185,50 @@ func (h *Handler) explorerData(r *http.Request, st *explorerState, op string, ex
 	}
 	if st.mode == "receive" {
 		var fresh []*broker.Delivery
+		freshDeleted := false
 		if op == "receive" {
 			mode := broker.PeekLock
 			if r.FormValue("settle") == "delete" {
 				mode = broker.ReceiveAndDelete
 			}
-			ds, err := h.opts.Broker.Receive(ctx, addr, st.count, mode)
-			if err != nil {
-				ex.Error = strings.TrimPrefix(err.Error(), "broker: ")
-			}
-			if mode == broker.ReceiveAndDelete {
-				if err == nil {
-					ex.Message = fmt.Sprintf("Received and deleted %d messages.", len(ds))
+			var ds []*broker.Delivery
+			var rerr error
+			if e.Properties.RequiresSession && st.queue == "active" {
+				if ex.SessionID == "" {
+					rerr = fmt.Errorf("session-enabled entities require a session ID to receive from the active queue")
+				} else {
+					var lock *broker.SessionLock
+					lock, rerr = h.opts.Broker.AcceptSession(ctx, addr, ex.SessionID)
+					if rerr == nil {
+						ds, rerr = h.opts.Broker.ReceiveSession(ctx, lock, st.count, mode)
+						if mode == broker.ReceiveAndDelete || rerr != nil || len(ds) == 0 {
+							h.opts.Broker.ReleaseSession(context.WithoutCancel(ctx), lock)
+						}
+					}
 				}
+			} else {
+				ds, rerr = h.opts.Broker.Receive(ctx, addr, st.count, mode)
+			}
+			if rerr != nil {
+				ex.Error = strings.TrimPrefix(rerr.Error(), "broker: ")
+			} else if mode == broker.ReceiveAndDelete {
+				ex.Message = fmt.Sprintf("Received and deleted %d messages.", len(ds))
 				fresh = ds
+				freshDeleted = true
 			} else {
 				fresh = ds
-				if err == nil {
-					ex.Message = fmt.Sprintf("Received %d messages. They stay locked until they are settled or their lock expires.", len(ds))
-				}
+				ex.Message = fmt.Sprintf("Received %d messages. They stay locked until they are settled or their lock expires.", len(ds))
 			}
 		}
 		// Messages received earlier, still held by this page.
+		now := h.opts.Now()
 		var keep []held
-		for _, v := range r.Form["held"] {
-			if x, ok := parseHeld(v); ok && !extra.settled(x.token) {
+		heldIn := r.Form["held"]
+		if len(heldIn) > maxPeekCount {
+			heldIn = heldIn[:maxPeekCount]
+		}
+		for _, v := range heldIn {
+			if x, ok := parseHeld(v); ok && !extra.settled(x.token) && x.locked.After(now) {
 				keep = append(keep, x)
 			}
 		}
@@ -212,12 +238,13 @@ func (h *Handler) explorerData(r *http.Request, st *explorerState, op string, ex
 				continue // The lock expired and the message moved on.
 			}
 			ds[0].LockToken, ds[0].LockedUntil = x.token, x.locked
-			add(ds[0])
+			add(ds[0], false)
 		}
 		for _, d := range fresh {
-			add(d)
+			add(d, freshDeleted)
 		}
 		ex.Shown = len(ex.Rows)
+		loadTabs()
 		return ex
 	}
 	from := int64(0)
@@ -233,13 +260,14 @@ func (h *Handler) explorerData(r *http.Request, st *explorerState, op string, ex
 		ex.Error = strings.TrimPrefix(err.Error(), "broker: ")
 	}
 	for _, d := range ds {
-		add(d)
+		add(d, false)
 		ex.Next = d.SequenceNumber + 1
 	}
 	if len(ds) == 0 {
 		ex.Next = from
 	}
 	ex.Shown = len(ex.Rows)
+	loadTabs()
 	return ex
 }
 
@@ -313,8 +341,13 @@ func (h *Handler) explorerDetail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	for _, v := range r.Form["held"] {
-		if x, ok := parseHeld(v); ok && x.seq == seq {
+	now := h.opts.Now()
+	heldIn := r.Form["held"]
+	if len(heldIn) > maxPeekCount {
+		heldIn = heldIn[:maxPeekCount]
+	}
+	for _, v := range heldIn {
+		if x, ok := parseHeld(v); ok && x.seq == seq && x.locked.After(now) {
 			d.LockToken, d.LockedUntil = x.token, x.locked
 		}
 	}
@@ -342,26 +375,32 @@ func (h *Handler) explorerSettle(w http.ResponseWriter, r *http.Request) {
 	tokens := r.Form["token"]
 	if len(tokens) == 0 {
 		extra.err = "Select the messages to " + action + "."
+		h.render(w, r, http.StatusOK, views.ExplorerBody(h.explorerData(r, st, "", extra)))
+		return
+	}
+	if len(tokens) > maxPeekCount {
+		tokens = tokens[:maxPeekCount]
+	}
+	var settle broker.Settlement
+	switch action {
+	case "complete":
+		settle = broker.Settlement{Kind: broker.SettleComplete}
+	case "abandon":
+		settle = broker.Settlement{Kind: broker.SettleAbandon}
+	case "defer":
+		settle = broker.Settlement{Kind: broker.SettleDefer}
+	case "deadletter":
+		settle = broker.Settlement{Kind: broker.SettleDeadLetter, Reason: r.FormValue("reason"), Description: r.FormValue("description")}
+	default:
+		extra.err = fmt.Sprintf("unknown action %q", action)
+		h.render(w, r, http.StatusOK, views.ExplorerBody(h.explorerData(r, st, "", extra)))
+		return
 	}
 	var ok, failed int
 	var firstErr error
+	items := make([]broker.BatchSettlement, 0, len(tokens))
 	for _, s := range tokens {
 		tok, err := parseToken(s)
-		if err == nil {
-			ctx := r.Context()
-			switch action {
-			case "complete":
-				err = h.opts.Broker.Complete(ctx, addr, tok)
-			case "abandon":
-				err = h.opts.Broker.Abandon(ctx, addr, tok, nil)
-			case "defer":
-				err = h.opts.Broker.Defer(ctx, addr, tok, nil)
-			case "deadletter":
-				err = h.opts.Broker.DeadLetter(ctx, addr, tok, r.FormValue("reason"), r.FormValue("description"), nil)
-			default:
-				err = fmt.Errorf("unknown action %q", action)
-			}
-		}
 		if err != nil {
 			failed++
 			if firstErr == nil {
@@ -369,11 +408,31 @@ func (h *Handler) explorerSettle(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		ok++
-		extra.done[tok] = true
+		items = append(items, broker.BatchSettlement{Token: tok, Settlement: settle})
+	}
+	if len(items) > 0 {
+		errs, batchErr := h.opts.Broker.SettleBatch(r.Context(), addr, items)
+		if batchErr != nil {
+			failed += len(items)
+			if firstErr == nil {
+				firstErr = batchErr
+			}
+		} else {
+			for i, err := range errs {
+				if err != nil {
+					failed++
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				ok++
+				extra.done[items[i].Token] = true
+			}
+		}
 	}
 	if ok > 0 {
-		extra.message = fmt.Sprintf("%s: %d messages.", strings.ToUpper(action[:1])+action[1:], ok)
+		extra.message = fmt.Sprintf("%s: %d messages.", views.Capitalize(action), ok)
 	}
 	if failed > 0 {
 		extra.err = fmt.Sprintf("%d messages failed: %s", failed, strings.TrimPrefix(firstErr.Error(), "broker: "))
@@ -402,24 +461,35 @@ func (h *Handler) explorerResend(w http.ResponseWriter, r *http.Request) {
 	}
 	target := sendTarget(st.e)
 	extra := &explorerExtra{}
-	sent := 0
-	for _, s := range r.Form["seq"] {
+	seqs := r.Form["seq"]
+	if len(seqs) > maxPeekCount {
+		seqs = seqs[:maxPeekCount]
+	}
+	var batch []broker.IncomingMessage
+	for _, s := range seqs {
 		seq, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			continue
 		}
 		d, err := h.peekSeq(r.Context(), addr, seq)
+		var in broker.IncomingMessage
 		if err == nil {
-			var in broker.IncomingMessage
-			if in, err = message.Resend(d); err == nil {
-				_, err = h.opts.Broker.Send(r.Context(), target.Path, []broker.IncomingMessage{in})
-			}
+			in, err = message.Resend(d)
 		}
 		if err != nil {
 			extra.err = fmt.Sprintf("Message %d: %s", seq, strings.TrimPrefix(err.Error(), "broker: "))
+			batch = nil
 			break
 		}
-		sent++
+		batch = append(batch, in)
+	}
+	sent := 0
+	if len(batch) > 0 {
+		if _, err := h.opts.Broker.Send(r.Context(), target.Path, batch); err != nil {
+			extra.err = strings.TrimPrefix(err.Error(), "broker: ")
+		} else {
+			sent = len(batch)
+		}
 	}
 	if sent == 0 && extra.err == "" {
 		extra.err = "Select the messages to send again."
@@ -513,32 +583,53 @@ func (h *Handler) sendMessages(w http.ResponseWriter, r *http.Request) {
 		fail(fmt.Sprintf("Repeat send: want between 1 and %d.", maxRepeat))
 		return
 	}
-	interval := time.Duration(max(f.IntervalMs, 0)) * time.Millisecond
-	if interval*time.Duration(f.Repeat-1) > maxRepeatWait {
+	if f.IntervalMs < 0 {
+		fail("Interval must not be negative.")
+		return
+	}
+	maxWaitMs := maxRepeatWait.Milliseconds()
+	if int64(f.IntervalMs) > maxWaitMs || (f.Repeat > 1 && int64(f.IntervalMs)*int64(f.Repeat-1) > maxWaitMs) {
 		fail(fmt.Sprintf("The repeated sends would take more than %v.", maxRepeatWait))
 		return
 	}
+	interval := time.Duration(f.IntervalMs) * time.Millisecond
 	target := sendTarget(e)
-	for i := 0; i < f.Repeat; i++ {
-		in, err := f.build()
-		if err == nil {
-			// Each repeat is a new message, so each gets its own id unless
-			// the form fixes one.
-			_, err = h.opts.Broker.Send(r.Context(), target.Path, []broker.IncomingMessage{in})
-		}
-		if err != nil {
-			msg := fmt.Sprintf("%s", strings.TrimPrefix(err.Error(), "broker: "))
-			if i > 0 {
-				msg = fmt.Sprintf("Sent %d of %d, then: %s", i, f.Repeat, msg)
+	if interval == 0 && f.Repeat > 1 {
+		batch := make([]broker.IncomingMessage, 0, f.Repeat)
+		for range f.Repeat {
+			in, err := f.build()
+			if err != nil {
+				fail(strings.TrimPrefix(err.Error(), "broker: "))
+				return
 			}
-			fail(msg)
+			batch = append(batch, in)
+		}
+		if _, err := h.opts.Broker.Send(r.Context(), target.Path, batch); err != nil {
+			fail(strings.TrimPrefix(err.Error(), "broker: "))
 			return
 		}
-		if i < f.Repeat-1 && interval > 0 {
-			select {
-			case <-time.After(interval):
-			case <-r.Context().Done():
+	} else {
+		for i := 0; i < f.Repeat; i++ {
+			in, err := f.build()
+			if err == nil {
+				// Each repeat is a new message, so each gets its own id unless
+				// the form fixes one.
+				_, err = h.opts.Broker.Send(r.Context(), target.Path, []broker.IncomingMessage{in})
+			}
+			if err != nil {
+				msg := fmt.Sprintf("%s", strings.TrimPrefix(err.Error(), "broker: "))
+				if i > 0 {
+					msg = fmt.Sprintf("Sent %d of %d, then: %s", i, f.Repeat, msg)
+				}
+				fail(msg)
 				return
+			}
+			if i < f.Repeat-1 && interval > 0 {
+				select {
+				case <-time.After(interval):
+				case <-r.Context().Done():
+					return
+				}
 			}
 		}
 	}
@@ -563,6 +654,9 @@ func (h *Handler) selectedOrPeeked(r *http.Request, st *explorerState) ([]*decod
 		return nil
 	}
 	if seqs := r.Form["seq"]; len(seqs) > 0 {
+		if len(seqs) > maxPeekCount {
+			seqs = seqs[:maxPeekCount]
+		}
 		for _, s := range seqs {
 			seq, err := strconv.ParseInt(s, 10, 64)
 			if err != nil {
@@ -655,8 +749,12 @@ func (h *Handler) explorerBody(w http.ResponseWriter, r *http.Request) {
 	if st == nil {
 		return
 	}
+	if len(r.Form["seq"]) != 1 {
+		http.Error(w, "select exactly one message to download its body", http.StatusBadRequest)
+		return
+	}
 	msgs, err := h.selectedOrPeeked(r, st)
-	if err != nil || len(msgs) != 1 || len(r.Form["seq"]) != 1 {
+	if err != nil || len(msgs) != 1 {
 		http.Error(w, "select exactly one message to download its body", http.StatusBadRequest)
 		return
 	}
@@ -684,7 +782,7 @@ func (h *Handler) explorerPurge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := broker.WithActor(r.Context(), Actor)
-	cutoff := h.opts.Now()
+	cutoff := h.opts.Now().Add(time.Millisecond)
 	extra := &explorerExtra{}
 	total := 0
 	for {

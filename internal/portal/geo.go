@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -12,6 +13,8 @@ import (
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/auth"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/portal/views"
 )
+
+const maxGeoAPIBody = 1 << 20
 
 // GeoDRAlias is a Geo-Disaster Recovery alias.
 type GeoDRAlias struct {
@@ -209,10 +212,16 @@ func geoConfigFromForm(r *http.Request) (GeoReplicationConfig, error) {
 		if cfg.MaxLag, err = time.ParseDuration(v); err != nil {
 			return cfg, fmt.Errorf("maximum replication lag: %v", err)
 		}
+		if cfg.MaxLag < 0 {
+			return cfg, fmt.Errorf("maximum replication lag must not be negative")
+		}
 	}
 	if v := strings.TrimSpace(r.PostFormValue("delay")); v != "" {
 		if cfg.Delay, err = time.ParseDuration(v); err != nil {
 			return cfg, fmt.Errorf("replication delay: %v", err)
+		}
+		if cfg.Delay < 0 {
+			return cfg, fmt.Errorf("replication delay must not be negative")
 		}
 	}
 	return cfg, nil
@@ -253,7 +262,7 @@ func (h *Handler) apiGeo(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) apiGeoDR(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Action, Alias, Primary, Secondary string }
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxGeoAPIBody)).Decode(&in); err != nil {
 		apiError(w, fmt.Errorf("decoding the request: %v", err))
 		return
 	}
@@ -266,24 +275,55 @@ func (h *Handler) apiGeoDR(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) apiGeoReplication(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Action                         string
-		Synchronous                    bool
-		MaxLagSeconds, DelayMillis     float64
-		PrimaryRegion, SecondaryRegion string
+		Action            string   `json:"action"`
+		Synchronous       bool     `json:"synchronous"`
+		MaxLagSeconds     float64  `json:"maxLagSeconds"`
+		DelayMilliseconds *float64 `json:"delayMilliseconds"`
+		DelayMillis       *float64 `json:"delayMillis"`
+		PrimaryRegion     string   `json:"primaryRegion"`
+		SecondaryRegion   string   `json:"secondaryRegion"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxGeoAPIBody)).Decode(&in); err != nil {
 		apiError(w, fmt.Errorf("decoding the request: %v", err))
 		return
 	}
+	delayMs := 0.0
+	switch {
+	case in.DelayMilliseconds != nil:
+		delayMs = *in.DelayMilliseconds
+	case in.DelayMillis != nil:
+		delayMs = *in.DelayMillis
+	}
+	maxLag, err := parseNonNegDuration(in.MaxLagSeconds, time.Second, "maxLagSeconds")
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	delay, err := parseNonNegDuration(delayMs, time.Millisecond, "delayMilliseconds")
+	if err != nil {
+		apiError(w, err)
+		return
+	}
 	cfg := GeoReplicationConfig{
-		Synchronous: in.Synchronous, MaxLag: time.Duration(in.MaxLagSeconds * float64(time.Second)),
-		Delay: time.Duration(in.DelayMillis * float64(time.Millisecond)), PrimaryRegion: in.PrimaryRegion, SecondaryRegion: in.SecondaryRegion,
+		Synchronous: in.Synchronous, MaxLag: maxLag, Delay: delay,
+		PrimaryRegion: in.PrimaryRegion, SecondaryRegion: in.SecondaryRegion,
 	}
 	if err := h.geoReplicationAction(r.Context(), in.Action, cfg); err != nil {
 		apiError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func parseNonNegDuration(v float64, unit time.Duration, name string) (time.Duration, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative finite number", name)
+	}
+	ns := v * float64(unit)
+	if ns >= math.Ldexp(1, 63) {
+		return 0, fmt.Errorf("%s is out of range", name)
+	}
+	return time.Duration(ns), nil
 }
 
 // apiAuthorized accepts the JSON API with a token in the Authorization

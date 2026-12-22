@@ -421,12 +421,34 @@ func (m *module) props(b *builder, in *instance, kind broker.EntityKind) (broker
 // idSegment returns the segment after the last kind in an Azure resource
 // id, such as the topic name of ".../topics/orders/subscriptions/audit".
 // The last one counts because ids start with /subscriptions/<guid>.
+// Queue and topic names may contain "/", so segments are joined up to the
+// next child resource keyword or the end of the id.
 func idSegment(id, kind string) (string, bool) {
-	parts := strings.Split(id, "/")
+	parts := strings.Split(strings.TrimRight(id, "/"), "/")
 	for i := len(parts) - 2; i >= 0; i-- {
-		if strings.EqualFold(parts[i], kind) {
+		if !strings.EqualFold(parts[i], kind) {
+			continue
+		}
+		if !strings.EqualFold(kind, "queues") && !strings.EqualFold(kind, "topics") {
+			if parts[i+1] == "" {
+				return "", false
+			}
 			return parts[i+1], true
 		}
+		end := len(parts)
+		for j := i + 1; j < len(parts); j++ {
+			if strings.EqualFold(parts[j], "subscriptions") ||
+				strings.EqualFold(parts[j], "authorizationRules") ||
+				strings.EqualFold(parts[j], "rules") {
+				end = j
+				break
+			}
+		}
+		seg := strings.Join(parts[i+1:end], "/")
+		if seg == "" {
+			return "", false
+		}
+		return seg, true
 	}
 	return "", false
 }
@@ -569,9 +591,6 @@ func (m *module) policy(b *builder, in *instance, address, name, scope string) {
 	b.policies = append(b.policies, config.DeclaredPolicy(scope, name, rights.Normalize(), "", ""))
 }
 
-// roleAssignment declares the role assignments of azurerm_role_assignment
-// resources whose scope is a Service Bus namespace, queue or topic and whose
-// role is a Service Bus data role. Others are not about this emulator.
 // namespaceOf names the namespace a resource is in: the namespace itself by
 // its name, others by the namespace in the id they point to. Resources that
 // point to none are in the default namespace.
@@ -641,14 +660,14 @@ func (m *module) networkRules(b *builder, in *instance, address string) {
 			b.leaveOut(unsupported.VNet, address+" network_rule_set.network_rules")
 		}
 	} else {
-		if v, ok := attrs["public_network_access_enabled"]; ok && v.IsKnown() && !v.IsNull() && v.Type() == cty.Bool && v.False() {
-			b.leaveOut(unsupported.PrivateLink, address+" public_network_access_enabled = false")
-		}
 		if hasBlock(m, in, "network_rules") {
 			b.leaveOut(unsupported.VNet, address+" network_rules")
 		}
 	}
-	if v, ok := attrs["ip_rules"]; ok && v.IsKnown() && !v.IsNull() && v.LengthInt() > 0 {
+	if v, ok := attrs["public_network_access_enabled"]; ok && v.IsKnown() && !v.IsNull() && v.Type() == cty.Bool && v.False() {
+		b.leaveOut(unsupported.PrivateLink, address+" public_network_access_enabled = false")
+	}
+	if v, ok := attrs["ip_rules"]; ok && v.IsKnown() && !v.IsNull() && v.CanIterateElements() && v.LengthInt() > 0 {
 		b.leaveOut(unsupported.IPFilter, address+" ip_rules")
 	}
 }
@@ -736,7 +755,7 @@ func (m *module) blocks(in *instance, typ string, names ...string) ([]hcl.Attrib
 }
 
 // customerManagedKey reads the encryption of a namespace from its
-// customer_managed_key block.
+// customer_managed_key blocks.
 func (m *module) customerManagedKey(b *builder, in *instance, address string) {
 	blocks, diags := m.blocks(in, "customer_managed_key", "key_vault_key_id", "identity_id", "infrastructure_encryption_enabled")
 	if diags.HasErrors() {
@@ -746,28 +765,42 @@ func (m *module) customerManagedKey(b *builder, in *instance, address string) {
 	if len(blocks) == 0 {
 		return
 	}
-	attrs := blocks[0]
 	enc := &broker.Encryption{}
-	for name, attr := range attrs {
-		v, diags := attr.Expr.Value(in.ctx)
-		if diags.HasErrors() || !v.IsWhollyKnown() || v.IsNull() {
-			b.errorf("%s: customer_managed_key.%s is not known%s", address, name, detail(diags))
-			return
-		}
-		switch name {
-		case "key_vault_key_id":
-			enc.KeyVaultKeyIDs = []string{v.AsString()}
-		case "identity_id":
-			enc.Identity = v.AsString()
-		case "infrastructure_encryption_enabled":
-			if on, err := convert.Convert(v, cty.Bool); err == nil {
-				enc.InfrastructureEncryption = on.True()
+	for _, attrs := range blocks {
+		for name, attr := range attrs {
+			v, diags := attr.Expr.Value(in.ctx)
+			if diags.HasErrors() || !v.IsWhollyKnown() || v.IsNull() {
+				b.errorf("%s: customer_managed_key.%s is not known%s", address, name, detail(diags))
+				return
+			}
+			switch name {
+			case "key_vault_key_id":
+				s, err := asString(v)
+				if err != nil {
+					b.errorf("%s: customer_managed_key.%s: %v", address, name, err)
+					return
+				}
+				enc.KeyVaultKeyIDs = append(enc.KeyVaultKeyIDs, s)
+			case "identity_id":
+				s, err := asString(v)
+				if err != nil {
+					b.errorf("%s: customer_managed_key.%s: %v", address, name, err)
+					return
+				}
+				enc.Identity = s
+			case "infrastructure_encryption_enabled":
+				if on, err := convert.Convert(v, cty.Bool); err == nil {
+					enc.InfrastructureEncryption = on.True()
+				}
 			}
 		}
 	}
 	b.encryption = enc
 }
 
+// roleAssignment declares the role assignments of azurerm_role_assignment
+// resources whose scope is a Service Bus namespace, queue or topic and whose
+// role is a Service Bus data role. Others are not about this emulator.
 func (m *module) roleAssignment(b *builder, in *instance, address string) {
 	scope, ok := m.stringArg(b, in, "scope")
 	if !ok || !strings.Contains(strings.ToLower(scope), "microsoft.servicebus/namespaces/") {
@@ -789,7 +822,7 @@ func (m *module) roleAssignment(b *builder, in *instance, address string) {
 	} else if t, ok := idSegment(scope, "topics"); ok {
 		entity = t
 	}
-	b.assignments = append(b.assignments, server.Assignment{Principal: principal, Role: role, Scope: strings.ToLower(entity)})
+	b.assignments = append(b.assignments, server.Assignment{Principal: principal, Role: role, Scope: broker.NormalizePath(entity)})
 }
 
 func (m *module) ruleEntity(b *builder, in *instance, address, name string) {

@@ -72,7 +72,6 @@ templ PropertiesPageView(l Layout, p PropertiesPage) {
 		</form>
 		<h3 class="section">Encryption</h3>
 		<form class="form" method="post" action="/$portal/properties/action">
-			<input type="hidden" name="action" value="set-encryption"/>
 			<label class="field">
 				<span>Customer-managed key (Key Vault key ids, one per line)</span>
 				<textarea name="keys" rows="2">{ p.KeyIDs }</textarea>
@@ -82,7 +81,7 @@ templ PropertiesPageView(l Layout, p PropertiesPage) {
 				<label class="check"><input type="checkbox" name="infrastructure" value="true" checked?={ p.Infrastructure }/> Infrastructure encryption (double encryption)</label>
 			</fieldset>
 			<div class="actions">
-				<button type="submit" class="primary">Save encryption</button>
+				<button type="submit" name="action" value="set-encryption" class="primary">Save encryption</button>
 				if p.Encrypted {
 					<button type="submit" name="action" value="clear-encryption" class="small">Remove</button>
 				}

@@ -25,10 +25,6 @@ func Parse(s string) (time.Duration, error) {
 	}
 	// Units must appear at most once each, in this order.
 	units := "WD"
-	scale := map[byte]float64{
-		'W': float64(7 * 24 * time.Hour),
-		'D': float64(24 * time.Hour),
-	}
 	var total float64
 	inTime := false
 	for rest != "" {
@@ -38,11 +34,6 @@ func Parse(s string) (time.Duration, error) {
 			}
 			inTime = true
 			units = "HMS"
-			scale = map[byte]float64{
-				'H': float64(time.Hour),
-				'M': float64(time.Minute),
-				'S': float64(time.Second),
-			}
 			rest = rest[1:]
 			continue
 		}
@@ -61,7 +52,7 @@ func Parse(s string) (time.Duration, error) {
 		if pos < 0 {
 			return 0, fmt.Errorf("invalid ISO 8601 duration %q: unexpected unit %q", s, rest[i])
 		}
-		total += n * scale[rest[i]]
+		total += n * unitScale(inTime, rest[i])
 		units = units[pos+1:]
 		rest = rest[i+1:]
 	}
@@ -69,6 +60,27 @@ func Parse(s string) (time.Duration, error) {
 		return Infinite, nil
 	}
 	return time.Duration(total), nil
+}
+
+func unitScale(inTime bool, unit byte) float64 {
+	if inTime {
+		switch unit {
+		case 'H':
+			return float64(time.Hour)
+		case 'M':
+			return float64(time.Minute)
+		case 'S':
+			return float64(time.Second)
+		}
+		return 0
+	}
+	switch unit {
+	case 'W':
+		return float64(7 * 24 * time.Hour)
+	case 'D':
+		return float64(24 * time.Hour)
+	}
+	return 0
 }
 
 // Format writes d as an ISO 8601 duration of days, hours, minutes and

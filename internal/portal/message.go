@@ -23,8 +23,7 @@ var stateNames = map[int]string{0: "Active", 1: "Deferred", 2: "Scheduled"}
 type decoded struct {
 	d   *broker.Delivery
 	msg *frames.Message
-	// body is the message body as bytes, and bodyKind says how it was
-	// carried: "data", "value" or "sequence".
+	// body is the message body as bytes.
 	body []byte
 }
 

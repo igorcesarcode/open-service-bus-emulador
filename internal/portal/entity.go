@@ -9,7 +9,6 @@ import (
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/duration"
-	"github.com/igorcesarcode/open-service-bus-emulador/internal/metrics"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/portal/views"
 )
 
@@ -67,7 +66,7 @@ func (h *Handler) entityLive(ctx context.Context, e *broker.Entity, rangeKey str
 	max := h.opts.Broker.MaxSizeBytes(e)
 	free := 100.0
 	if max > 0 {
-		free = 100 * (1 - float64(c.SizeBytes)/float64(max))
+		free = maxFloat(0, minFloat(100, 100*(1-float64(c.SizeBytes)/float64(max))))
 	}
 	size, unit := splitBytes(formatBytes(c.SizeBytes))
 	l := views.EntityLive{Path: e.Path, Ranges: rangeOptions(rg), Range: rg.Key}
@@ -86,30 +85,28 @@ func (h *Handler) entityLive(ctx context.Context, e *broker.Entity, rangeKey str
 	if e.Kind != broker.KindTopic {
 		l.Counts = []views.Tile{
 			{Label: "Active", Value: fmt.Sprint(c.Active)},
+			{Label: "Deferred", Value: fmt.Sprint(c.Deferred)},
 			{Label: "Dead-letter", Value: fmt.Sprint(c.DeadLetter)},
 			{Label: "Scheduled", Value: fmt.Sprint(c.Scheduled)},
 			{Label: "Transfer dead-letter", Value: fmt.Sprint(c.TransferDeadLetter)},
 		}
 	}
-	line := func(names map[metrics.Name]string, order []metrics.Name, gauge bool) []lineSeries {
-		var out []lineSeries
-		for _, n := range order {
-			out = append(out, lineSeries{name: names[n], points: m[n], gauge: gauge})
-		}
-		return out
-	}
-	req := line(map[metrics.Name]string{
-		metrics.IncomingRequests: "Incoming Requests", metrics.SuccessfulRequests: "Successful Requests",
-		metrics.ServerErrors: "Server Errors", metrics.UserErrors: "User Errors", metrics.ThrottledRequests: "Throttled Requests",
-	}, []metrics.Name{metrics.IncomingRequests, metrics.SuccessfulRequests, metrics.ServerErrors, metrics.UserErrors, metrics.ThrottledRequests}, false)
-	msg := append(line(map[metrics.Name]string{
-		metrics.IncomingMessages: "Incoming Messages", metrics.OutgoingMessages: "Outgoing Messages",
-	}, []metrics.Name{metrics.IncomingMessages, metrics.OutgoingMessages}, false),
-		line(map[metrics.Name]string{metrics.ActiveMessages: "Active Messages", metrics.DeadletteredMessages: "Dead-lettered Messages"},
-			[]metrics.Name{metrics.ActiveMessages, metrics.DeadletteredMessages}, true)...)
-	l.Requests = buildChart("Requests", req, from, to, h.opts.Location)
-	l.Messages = buildChart("Messages", msg, from, to, h.opts.Location)
+	l.Requests, l.Messages = h.standardCharts(m, from, to)
 	return l, nil
+}
+
+func minFloat(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // splitBytes separates "2.1 KB" into the number and the unit.
@@ -118,7 +115,7 @@ func splitBytes(s string) (string, string) {
 	return num, unit
 }
 
-func entityProps(e *broker.Entity) []views.KV {
+func entityProps(e *broker.Entity, loc *time.Location) []views.KV {
 	p := e.Properties
 	kv := []views.KV{{Key: "Status", Value: string(p.Status)}}
 	add := func(k, v string) { kv = append(kv, views.KV{Key: k, Value: v}) }
@@ -143,9 +140,9 @@ func entityProps(e *broker.Entity) []views.KV {
 		add("Express", yesNo(p.EnableExpress))
 		add("Max message size", fmt.Sprintf("%d KB", p.MaxMessageSizeInKilobytes))
 	}
-	add("Created", e.CreatedAt.Format("2006-01-02 15:04:05 MST"))
-	add("Updated", e.UpdatedAt.Format("2006-01-02 15:04:05 MST"))
-	add("Last accessed", e.AccessedAt.Format("2006-01-02 15:04:05 MST"))
+	add("Created", e.CreatedAt.In(loc).Format("2006-01-02 15:04:05 MST"))
+	add("Updated", e.UpdatedAt.In(loc).Format("2006-01-02 15:04:05 MST"))
+	add("Last accessed", e.AccessedAt.In(loc).Format("2006-01-02 15:04:05 MST"))
 	return kv
 }
 
@@ -162,7 +159,7 @@ func (h *Handler) subscriptionRows(ctx context.Context, topic, query string) ([]
 		}
 		rows = append(rows, views.SubscriptionRow{
 			Name: s.Name, Path: s.Path, Status: string(s.Properties.Status),
-			Messages: c.Active + c.DeadLetter + c.Scheduled + c.TransferDeadLetter, MaxDelivery: s.Properties.MaxDeliveryCount,
+			Messages: c.Active + c.Deferred + c.DeadLetter + c.Scheduled + c.TransferDeadLetter, MaxDelivery: s.Properties.MaxDeliveryCount,
 		})
 	}
 	return rows, nil
@@ -178,7 +175,7 @@ func (h *Handler) entityPage(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, err)
 		return
 	}
-	page := views.EntityPage{Kind: string(e.Kind), Name: e.Name, Path: e.Path, Props: entityProps(e), Live: live}
+	page := views.EntityPage{Kind: string(e.Kind), Name: e.Name, Path: e.Path, Props: entityProps(e, h.opts.Location), Live: live}
 	if e.Topic != nil {
 		page.TopicPath, page.TopicName = e.Topic.Path, e.Topic.Name
 		page.Name = e.Name

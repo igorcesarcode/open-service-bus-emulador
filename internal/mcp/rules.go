@@ -166,7 +166,7 @@ func (s *Server) registerRuleTools() {
 			for k, v := range in.Properties {
 				sample.User[k] = jsonValue(v)
 			}
-			var out []any
+			out := make([]any, 0)
 			for _, r := range broker.TestRules(rules, sample) {
 				v := map[string]any{"rule": r.Name, "matched": r.Matched}
 				if r.Error != "" {

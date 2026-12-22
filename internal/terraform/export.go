@@ -10,9 +10,11 @@ import (
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
 
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/auth"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/config"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/duration"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/filter"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/server"
 )
 
@@ -29,12 +31,12 @@ func Export(c *config.Config) string {
 		namespaces = c.Namespaces
 	}
 	byName := map[string]string{}
-	for i, ns := range namespaces {
+	for _, ns := range namespaces {
 		name := ns.Name
 		if name == "" {
 			name = "emulator"
 		}
-		byName[strings.ToLower(name)] = e.namespace(i, name, ns)
+		byName[strings.ToLower(name)] = e.namespace(name, ns)
 	}
 	for _, g := range c.GeoDR {
 		p, ok1 := byName[strings.ToLower(g.Primary)]
@@ -83,7 +85,7 @@ func quote(s string) string {
 	return strings.ReplaceAll(q, "%{", "%%{")
 }
 
-func (e *exporter) namespace(i int, name string, c *config.Config) string {
+func (e *exporter) namespace(name string, c *config.Config) string {
 	rg := e.label("rg", name)
 	nsLabel := e.label("ns", name)
 	e.line("resource \"azurerm_resource_group\" %s {", rg)
@@ -117,17 +119,19 @@ func (e *exporter) namespace(i int, name string, c *config.Config) string {
 			e.line("    identity_ids = [%s]", quote(enc.Identity))
 			e.line("  }")
 		}
-		key := ""
-		if len(enc.KeyVaultKeyIDs) > 0 {
-			key = enc.KeyVaultKeyIDs[0]
+		keys := enc.KeyVaultKeyIDs
+		if len(keys) == 0 {
+			keys = []string{""}
 		}
-		e.line("  customer_managed_key {")
-		e.line("    key_vault_key_id                  = %s", quote(key))
-		if enc.Identity != "" {
-			e.line("    identity_id                       = %s", quote(enc.Identity))
+		for _, key := range keys {
+			e.line("  customer_managed_key {")
+			e.line("    key_vault_key_id                  = %s", quote(key))
+			if enc.Identity != "" {
+				e.line("    identity_id                       = %s", quote(enc.Identity))
+			}
+			e.line("    infrastructure_encryption_enabled = %t", enc.InfrastructureEncryption)
+			e.line("  }")
 		}
-		e.line("    infrastructure_encryption_enabled = %t", enc.InfrastructureEncryption)
-		e.line("  }")
 	}
 	e.line("}")
 	e.line("")
@@ -180,7 +184,7 @@ func (e *exporter) namespace(i int, name string, c *config.Config) string {
 	for _, p := range c.Policies {
 		typ, arg, id := "azurerm_servicebus_namespace_authorization_rule", "namespace_id", nsID
 		if p.Scope != "" {
-			target, ok := ids[p.Scope]
+			target, ok := ids[broker.NormalizePath(p.Scope)]
 			if !ok {
 				continue
 			}
@@ -193,14 +197,14 @@ func (e *exporter) namespace(i int, name string, c *config.Config) string {
 		e.line("resource %q %s {", typ, e.label("rule", name, p.Scope, p.Name))
 		e.line("  name = %s", quote(p.Name))
 		e.line("  %s = %s", arg, id)
-		e.line("  listen = %t", p.Rights.Has(1))
-		e.line("  send   = %t", p.Rights.Has(2))
-		e.line("  manage = %t", p.Rights.Has(4))
+		e.line("  listen = %t", p.Rights.Has(auth.Listen))
+		e.line("  send   = %t", p.Rights.Has(auth.Send))
+		e.line("  manage = %t", p.Rights.Has(auth.Manage))
 		e.line("}")
 		e.line("")
 	}
 	for _, a := range c.Assignments {
-		target, ok := ids[a.Scope]
+		target, ok := ids[broker.NormalizePath(a.Scope)]
 		if !ok {
 			continue
 		}
@@ -212,7 +216,7 @@ func (e *exporter) namespace(i int, name string, c *config.Config) string {
 		e.line("")
 	}
 	for _, l := range c.Locks {
-		target, ok := ids[l.Scope]
+		target, ok := ids[broker.NormalizePath(l.Scope)]
 		if !ok {
 			continue
 		}
@@ -322,6 +326,9 @@ func (e *exporter) rules(ns, topic string, s server.Subscription, subID string) 
 		case broker.FilterCorrelation:
 			e.line("  filter_type     = \"CorrelationFilter\"")
 			f := r.Filter.Correlation
+			if f == nil {
+				f = &filter.CorrelationFilter{}
+			}
 			e.line("  correlation_filter {")
 			for _, kv := range [][2]string{
 				{"content_type", f.ContentType}, {"correlation_id", f.CorrelationID}, {"label", f.Subject},

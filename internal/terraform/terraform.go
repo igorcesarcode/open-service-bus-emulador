@@ -56,8 +56,24 @@ type Result struct {
 	Warnings []string
 }
 
-// maxModuleDepth bounds nested module calls.
-const maxModuleDepth = 16
+// maxModuleDepth bounds nested module calls, and maxModuleCalls bounds total
+// module invocations across a configuration load.
+const (
+	maxModuleDepth = 16
+	maxModuleCalls = 256
+)
+
+type loadState struct {
+	activeDirs map[string]bool
+	calls      int
+}
+
+func cleanAbs(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(dir)
+}
 
 // Load reads the Terraform configuration in dir, or in the single file
 // dir names.
@@ -72,11 +88,13 @@ func Load(dir string, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	m.rootDir = root
 	if err := setRootVariables(m, root, opts); err != nil {
 		return nil, err
 	}
 	b := newBuilder(opts)
-	if err := load(b, m, root, 0); err != nil {
+	st := &loadState{activeDirs: map[string]bool{cleanAbs(root): true}}
+	if err := load(b, m, root, 0, st); err != nil {
 		return nil, err
 	}
 	c, err := b.config()
@@ -129,9 +147,16 @@ func setRootVariables(m *module, root string, opts Options) error {
 		}
 	}
 	var auto []string
-	for _, pattern := range []string{"*.auto.tfvars", "*.auto.tfvars.json"} {
-		m, _ := filepath.Glob(filepath.Join(root, pattern))
-		auto = append(auto, m...)
+	if entries, err := os.ReadDir(root); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasSuffix(name, ".auto.tfvars") || strings.HasSuffix(name, ".auto.tfvars.json") {
+				auto = append(auto, filepath.Join(root, name))
+			}
+		}
 	}
 	sort.Strings(auto)
 	files = append(append(files, auto...), opts.VarFiles...)
@@ -158,7 +183,7 @@ func setRootVariables(m *module, root string, opts Options) error {
 }
 
 // load evaluates m and adds its entities and those of its modules.
-func load(b *builder, m *module, root string, depth int) error {
+func load(b *builder, m *module, root string, depth int, st *loadState) error {
 	if depth > maxModuleDepth {
 		return fmt.Errorf("%s: modules nested deeper than %d", m.path, maxModuleDepth)
 	}
@@ -166,6 +191,9 @@ func load(b *builder, m *module, root string, depth int) error {
 	m.entities(b)
 	ctx := m.context()
 	for _, blk := range m.modules {
+		if len(blk.Labels) == 0 {
+			return fmt.Errorf("%s: module block requires a label", m.path)
+		}
 		base := m.prefix() + "module." + blk.Labels[0]
 		keys, keyed, counted, diags := expansionKeys(blk.Body, ctx)
 		if keys == nil {
@@ -174,7 +202,7 @@ func load(b *builder, m *module, root string, depth int) error {
 		}
 		for _, k := range keys {
 			ictx, suffix := expansionContext(ctx, k, keyed, counted)
-			if err := loadModuleCall(b, m, root, depth, blk, base, base+suffix, ictx); err != nil {
+			if err := loadModuleCall(b, m, root, depth, st, blk, base, base+suffix, ictx); err != nil {
 				return err
 			}
 		}
@@ -183,7 +211,11 @@ func load(b *builder, m *module, root string, depth int) error {
 }
 
 // loadModuleCall reads one instance of a module call.
-func loadModuleCall(b *builder, m *module, root string, depth int, blk *hclsyntax.Block, base, address string, ctx *hcl.EvalContext) error {
+func loadModuleCall(b *builder, m *module, root string, depth int, st *loadState, blk *hclsyntax.Block, base, address string, ctx *hcl.EvalContext) error {
+	st.calls++
+	if st.calls > maxModuleCalls {
+		return fmt.Errorf("%s: too many module calls (limit %d)", address, maxModuleCalls)
+	}
 	dir, err := moduleDir(m, root, blk, base)
 	if err != nil {
 		return err
@@ -198,10 +230,17 @@ func loadModuleCall(b *builder, m *module, root string, depth int, blk *hclsynta
 		}
 		return nil
 	}
+	absDir := cleanAbs(dir)
+	if st.activeDirs[absDir] {
+		return fmt.Errorf("%s: module source cycle detected at %s", address, dir)
+	}
+	st.activeDirs[absDir] = true
+	defer delete(st.activeDirs, absDir)
 	child, err := parseModule(dir, address, nil)
 	if err != nil {
 		return fmt.Errorf("%s: %w", address, err)
 	}
+	child.rootDir = root
 	if err := child.setDefaults(); err != nil {
 		return fmt.Errorf("%s: %w", address, err)
 	}
@@ -221,7 +260,7 @@ func loadModuleCall(b *builder, m *module, root string, depth int, blk *hclsynta
 			return fmt.Errorf("%s: %w", address, err)
 		}
 	}
-	return load(b, child, root, depth+1)
+	return load(b, child, root, depth+1, st)
 }
 
 // indexSuffix matches the [key] or [0] of a module instance address.
@@ -245,7 +284,7 @@ func moduleDir(m *module, root string, blk *hclsyntax.Block, address string) (st
 		return "", fmt.Errorf("%s: source is required", address)
 	}
 	v, diags := attr.Expr.Value(nil)
-	if diags.HasErrors() || v.Type() != cty.String {
+	if diags.HasErrors() || !v.IsKnown() || v.IsNull() || v.Type() != cty.String {
 		return "", fmt.Errorf("%s: source must be a literal string", address)
 	}
 	source := v.AsString()

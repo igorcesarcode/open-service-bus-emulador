@@ -66,11 +66,15 @@ func (b *builder) listNames(blk *hclsyntax.Block) map[string]string {
 	names := map[string]string{adapterQueues: adapterQueues, adapterTopics: adapterTopics, adapterSubs: adapterSubs}
 	source := ""
 	if attr, ok := blk.Body.Attributes["source"]; ok {
-		if v, diags := attr.Expr.Value(nil); !diags.HasErrors() && v.Type() == cty.String {
+		if v, diags := attr.Expr.Value(nil); !diags.HasErrors() && v.IsKnown() && !v.IsNull() && v.Type() == cty.String {
 			source = v.AsString()
 		}
 	}
-	for _, key := range []string{"*", source, blk.Labels[0]} {
+	modLabel := ""
+	if len(blk.Labels) > 0 {
+		modLabel = blk.Labels[0]
+	}
+	for _, key := range []string{"*", source, modLabel} {
 		if l, ok := b.opts.ModuleMap[key]; ok && key != "" {
 			for builtin, name := range map[string]string{adapterQueues: l.Queues, adapterTopics: l.Topics, adapterSubs: l.Subscriptions} {
 				if name != "" {

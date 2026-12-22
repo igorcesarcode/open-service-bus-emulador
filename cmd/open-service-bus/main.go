@@ -217,40 +217,15 @@ func run(args []string) error {
 		entities.Merge(c)
 	}
 	unsupported.Log(logger, "configuration", entities.Unsupported)
-	def, others := entities.Split(*nsName)
-	opts.Namespace = *nsName
-	if opts.Namespace == "" {
-		opts.Namespace = def.Name
-	}
-	// A full host name, as in "orders.servicebus.windows.net", is its first
-	// label, which is what selects a namespace.
-	opts.Namespace, _, _ = strings.Cut(opts.Namespace, ".")
-	for _, o := range others {
-		opts.Namespaces = append(opts.Namespaces, server.NamespaceOptions{
-			Name: o.Name, Queues: o.Queues, Topics: o.Topics, Policies: o.Policies, Assignments: o.Assignments,
-			DisableLocalAuth: o.LocalAuthDisabled, GeoReplication: o.GeoReplication,
-			Tags: o.Tags, Locks: o.Locks, Encryption: o.Encryption,
-		})
-	}
-	opts.GeoDR, opts.GeoReplication = entities.GeoDR, def.GeoReplication
-	entities = def
-	opts.Queues, opts.Topics = entities.Queues, entities.Topics
-	opts.Tags, opts.Locks, opts.Encryption = entities.Tags, entities.Locks, entities.Encryption
+	explicit := false
+	fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "partitions" })
+	applyConfig(&opts, entities, *nsName, *disableLocalAuth, explicit)
 	mode, err := auth.ParseMode(*authMode)
 	if err != nil {
 		return fmt.Errorf("-auth: %w", err)
 	}
 	opts.Auth = mode
 	opts.DevIssuer, opts.OIDCIssuer, opts.OIDCJWKS = *devIssuer, *oidcIssuer, *oidcJWKS
-	// A premium_messaging_partitions in the Terraform sets the count unless
-	// -partitions was passed.
-	explicit := false
-	fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "partitions" })
-	if entities.Partitions > 0 && !explicit {
-		opts.Partitions = entities.Partitions
-	}
-	opts.DisableLocalAuth = *disableLocalAuth || entities.LocalAuthDisabled
-	opts.Policies, opts.Assignments = entities.Policies, entities.Assignments
 	if err := addEntities(&opts, queues, topics, subs); err != nil {
 		return err
 	}
@@ -263,11 +238,6 @@ func run(args []string) error {
 		opts.TLSCertificate = &cert
 	}
 
-	if *pprofAddr != "" {
-		if err := servePprof(*pprofAddr, logger); err != nil {
-			return fmt.Errorf("-pprof: %w", err)
-		}
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	opts.Export = export.Files
@@ -282,7 +252,14 @@ func run(args []string) error {
 		return errors.Join(err, srv.Close())
 	}
 	if err := srv.Start(); err != nil {
-		return err
+		return errors.Join(err, srv.Close())
+	}
+	if *pprofAddr != "" {
+		stopPprof, err := servePprof(*pprofAddr, logger)
+		if err != nil {
+			return errors.Join(fmt.Errorf("-pprof: %w", err), srv.Close())
+		}
+		defer stopPprof()
 	}
 	if *tlsCertOut != "" {
 		if err := os.WriteFile(*tlsCertOut, srv.CertificatePEM(), 0o644); err != nil {
@@ -304,8 +281,8 @@ func run(args []string) error {
 	}
 	logger.Info("open-service-bus listening",
 		"version", version,
-		"addr", srv.Addr().String(),
-		"http_addr", srv.HTTPAddr().String(),
+		"addr", addrString(srv.Addr()),
+		"http_addr", addrString(srv.HTTPAddr()),
 		"auth", string(mode),
 		"db", opts.DBPath,
 		"config", *configPath,
@@ -322,6 +299,44 @@ func run(args []string) error {
 		m.Close()
 	}
 	return srv.Close()
+}
+
+func addrString(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	return a.String()
+}
+
+// applyConfig populates opts from the loaded configuration. The CLI
+// disableLocalAuth flag applies to every namespace; a default namespace's
+// local_auth_enabled = false applies only to the default namespace.
+func applyConfig(opts *server.Options, entities *config.Config, nsName string, disableLocalAuth, partitionsExplicit bool) {
+	def, others := entities.Split(nsName)
+	opts.Namespace = nsName
+	if opts.Namespace == "" {
+		opts.Namespace = def.Name
+	}
+	// A full host name, as in "orders.servicebus.windows.net", is its first
+	// label, which is what selects a namespace.
+	opts.Namespace, _, _ = strings.Cut(opts.Namespace, ".")
+	for _, o := range others {
+		opts.Namespaces = append(opts.Namespaces, server.NamespaceOptions{
+			Name: o.Name, Queues: o.Queues, Topics: o.Topics, Policies: o.Policies, Assignments: o.Assignments,
+			DisableLocalAuth: disableLocalAuth || o.LocalAuthDisabled, GeoReplication: o.GeoReplication,
+			Tags: o.Tags, Locks: o.Locks, Encryption: o.Encryption,
+		})
+	}
+	opts.GeoDR, opts.GeoReplication = entities.GeoDR, def.GeoReplication
+	opts.Queues, opts.Topics = def.Queues, def.Topics
+	opts.Tags, opts.Locks, opts.Encryption = def.Tags, def.Locks, def.Encryption
+	// A premium_messaging_partitions in the Terraform sets the count unless
+	// -partitions was passed.
+	if def.Partitions > 0 && !partitionsExplicit {
+		opts.Partitions = def.Partitions
+	}
+	opts.DisableLocalAuth = disableLocalAuth || def.LocalAuthDisabled
+	opts.Policies, opts.Assignments = def.Policies, def.Assignments
 }
 
 // envName is the environment variable that stands for the flag name:

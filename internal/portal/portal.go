@@ -208,16 +208,9 @@ func formatUptime(d time.Duration) string {
 	return fmt.Sprintf("%dm %ds", d/time.Minute, d%time.Minute/time.Second)
 }
 
-func (h *Handler) overviewData(ctx context.Context, rangeKey string) (views.Overview, error) {
-	rg := findRange(rangeKey)
-	to := h.opts.Now()
-	from := to.Add(-rg.Span)
-	m, err := h.opts.Broker.Metrics(ctx, metrics.Namespace, from, to, rg.Step)
-	if err != nil {
-		return views.Overview{}, err
-	}
+func (h *Handler) standardCharts(m map[metrics.Name][]metrics.Point, from, to time.Time) (requests, messages views.Chart) {
 	pick := func(names map[metrics.Name]string, order []metrics.Name, gauge bool) []lineSeries {
-		var out []lineSeries
+		out := make([]lineSeries, 0, len(order))
 		for _, n := range order {
 			out = append(out, lineSeries{name: names[n], points: m[n], gauge: gauge})
 		}
@@ -233,10 +226,22 @@ func (h *Handler) overviewData(ctx context.Context, rangeKey string) (views.Over
 		pick(map[metrics.Name]string{
 			metrics.ActiveMessages: "Active Messages", metrics.DeadletteredMessages: "Dead-lettered Messages",
 		}, []metrics.Name{metrics.ActiveMessages, metrics.DeadletteredMessages}, true)...)
+	return buildChart("Requests", req, from, to, h.opts.Location), buildChart("Messages", msg, from, to, h.opts.Location)
+}
+
+func (h *Handler) overviewData(ctx context.Context, rangeKey string) (views.Overview, error) {
+	rg := findRange(rangeKey)
+	to := h.opts.Now()
+	from := to.Add(-rg.Span)
+	m, err := h.opts.Broker.Metrics(ctx, metrics.Namespace, from, to, rg.Step)
+	if err != nil {
+		return views.Overview{}, err
+	}
+	reqChart, msgChart := h.standardCharts(m, from, to)
 	return views.Overview{
 		Info: h.info(), Ranges: rangeOptions(rg), Range: rg.Key,
-		Requests: buildChart("Requests", req, from, to, h.opts.Location),
-		Messages: buildChart("Messages", msg, from, to, h.opts.Location),
+		Requests: reqChart,
+		Messages: msgChart,
 	}, nil
 }
 
@@ -346,7 +351,7 @@ func (h *Handler) entities(kind broker.EntityKind, rowsOnly bool) http.HandlerFu
 		if kind == broker.KindTopic {
 			nav = views.NavTopics
 		}
-		h.render(w, r, http.StatusOK, views.EntitiesPage(h.layout(strings.ToUpper(string(kind[:1]))+string(kind[1:])+"s", nav), list))
+		h.render(w, r, http.StatusOK, views.EntitiesPage(h.layout(views.Capitalize(string(kind))+"s", nav), list))
 	}
 }
 

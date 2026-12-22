@@ -2,12 +2,18 @@ package main
 
 import (
 	"flag"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/broker"
+	"github.com/igorcesarcode/open-service-bus-emulador/internal/config"
 	"github.com/igorcesarcode/open-service-bus-emulador/internal/server"
 )
 
@@ -132,4 +138,74 @@ func TestApplyEnv(t *testing.T) {
 			t.Error("applyEnv set an mcp flag")
 		}
 	})
+}
+
+func TestAddrStringNilSafe(t *testing.T) {
+	if got := addrString(nil); got != "" {
+		t.Errorf("addrString(nil) = %q, want empty", got)
+	}
+	a := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5672}
+	if got := addrString(a); got != "127.0.0.1:5672" {
+		t.Errorf("addrString(tcp) = %q, want 127.0.0.1:5672", got)
+	}
+}
+
+func TestApplyConfigLocalAuthIsolation(t *testing.T) {
+	cfg := &config.Config{
+		Namespaces: []*config.Config{
+			{Name: "primary", LocalAuthDisabled: true},
+			{Name: "secondary", LocalAuthDisabled: false},
+		},
+	}
+
+	// Default namespace local_auth_enabled = false must not disable local auth
+	// on sibling namespaces.
+	var opts server.Options
+	applyConfig(&opts, cfg, "", false, false)
+	if !opts.DisableLocalAuth {
+		t.Error("default namespace DisableLocalAuth = false, want true")
+	}
+	if len(opts.Namespaces) != 1 || opts.Namespaces[0].DisableLocalAuth {
+		t.Errorf("secondary namespace DisableLocalAuth = %+v, want false", opts.Namespaces)
+	}
+
+	// Global CLI -disable-local-auth must disable local auth on every namespace.
+	cfg2 := &config.Config{
+		Namespaces: []*config.Config{
+			{Name: "primary", LocalAuthDisabled: false},
+			{Name: "secondary", LocalAuthDisabled: false},
+		},
+	}
+	var opts2 server.Options
+	applyConfig(&opts2, cfg2, "", true, false)
+	if !opts2.DisableLocalAuth || len(opts2.Namespaces) != 1 || !opts2.Namespaces[0].DisableLocalAuth {
+		t.Errorf("CLI -disable-local-auth did not apply to all namespaces: def=%v others=%+v", opts2.DisableLocalAuth, opts2.Namespaces)
+	}
+}
+
+func TestRunStartErrorAndExportSkipsPprof(t *testing.T) {
+	// -export must exit cleanly without starting pprof even if -pprof is invalid.
+	exportDir := filepath.Join(t.TempDir(), "out")
+	if err := run([]string{"-export", exportDir, "-pprof", "256.256.256.256:99999", "-queue", "orders"}); err != nil {
+		t.Fatalf("run(-export) error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(exportDir, "Config.json")); err != nil {
+		t.Errorf("Config.json not written: %v", err)
+	}
+
+	// All listeners disabled causes srv.Start() to fail and close cleanly.
+	if err := run([]string{"-listen", "", "-amqp-addr", "", "-http-addr", ""}); err == nil {
+		t.Error("run() with no listeners succeeded, want error")
+	}
+}
+
+func TestServePprofLifecycle(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	stop, err := servePprof("127.0.0.1:0", logger)
+	if err != nil {
+		t.Fatalf("servePprof() error: %v", err)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("stopPprof() error: %v", err)
+	}
 }

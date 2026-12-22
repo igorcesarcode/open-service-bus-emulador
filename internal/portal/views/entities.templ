@@ -5,7 +5,7 @@ import "fmt"
 templ EntitiesPage(l Layout, e EntityList) {
 	@Page(l) {
 		<div class="commands">
-			<a class="cmd" href={ templ.SafeURL("/$portal/" + e.Kind + "s/new") }>+ { title(e.Kind) }</a>
+			<a class="cmd" href={ templ.SafeURL("/$portal/" + e.Kind + "s/new") }>+ { Capitalize(e.Kind) }</a>
 			<button class="cmd" type="button" hx-get={ "/$portal/" + e.Kind + "s/rows" } hx-target="#rows" hx-include="#q">&#8635; Refresh</button>
 		</div>
 		<input id="q" class="search" type="search" name="q" value={ e.Query } placeholder={ "Search " + e.Kind + "s by name" } hx-get={ "/$portal/" + e.Kind + "s/rows" } hx-trigger="input changed delay:250ms, search" hx-target="#rows"/>
@@ -22,13 +22,6 @@ templ EntitiesPage(l Layout, e EntityList) {
 			</tbody>
 		</table>
 	}
-}
-
-func title(kind string) string {
-	if kind == "" {
-		return ""
-	}
-	return string(kind[0]-32) + kind[1:]
 }
 
 templ EntityRows(e EntityList) {
@@ -49,7 +42,7 @@ templ EntityRows(e EntityList) {
 				<td class="num">{ r.MaxSize }</td>
 			}
 			<td class="act">
-				<button type="button" class="small danger" hx-post="/$portal/entities/delete" hx-vals={ fmt.Sprintf(`{"path": %q}`, r.Path) } hx-confirm={ "Delete " + e.Kind + " " + r.Name + " and its messages?" } hx-target="closest tr" hx-swap="outerHTML">Delete</button>
+				<button type="button" class="small danger" hx-post="/$portal/entities/delete" hx-vals={ hxVals("path", r.Path) } hx-confirm={ "Delete " + e.Kind + " " + r.Name + " and its messages?" } hx-target="closest tr" hx-swap="outerHTML">Delete</button>
 			</td>
 		</tr>
 	}

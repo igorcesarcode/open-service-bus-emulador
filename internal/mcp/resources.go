@@ -80,12 +80,15 @@ func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any,
 			tool = "list_entities"
 		case len(parts) == 1 && parts[0] == "activity":
 			tool = "query_activity_log"
-		case len(parts) == 2 && (parts[0] == "queues" || parts[0] == "topics"):
+		case len(parts) >= 2 && parts[0] == "queues":
 			tool = "get_entity"
-			args["path"] = parts[1]
-		case len(parts) == 4 && parts[0] == "topics" && parts[2] == "subscriptions":
+			args["path"] = strings.Join(parts[1:], "/")
+		case len(parts) >= 4 && parts[0] == "topics" && strings.EqualFold(parts[len(parts)-2], "subscriptions"):
 			tool = "get_entity"
-			args["path"] = parts[1] + "/Subscriptions/" + parts[3]
+			args["path"] = strings.Join(parts[1:len(parts)-2], "/") + "/Subscriptions/" + parts[len(parts)-1]
+		case len(parts) >= 2 && parts[0] == "topics":
+			tool = "get_entity"
+			args["path"] = strings.Join(parts[1:], "/")
 		default:
 			return nil, invalidParams("unknown resource %q", p.URI)
 		}
